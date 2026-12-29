@@ -6,6 +6,30 @@ Does a packed causal LM batch expose exactly the same token prefixes and predict
 
 A position reset alone can still leave a global attention triangle. A correct attention mask can still leave a loss term across a sample boundary. The checker examines both.
 
+## Gradient accumulation across DDP ranks
+
+The separate [window checker](Window.lean) checks one full or final partial window, including packed prompt/completion masks. The [two-rank CPU capture](examples/ddp.json) has active target counts **3, 0, 1, 1**. DDP averages gradients across two ranks. Each local summed loss therefore uses a multiplier of **2/5**. Averaging microbatch means instead gives the first microbatch a multiplier of 2/12 and changes both loss and gradient.
+
+```sh
+lake exe window examples/ddp.json
+lake exe window examples/empty.json
+lake exe window examples/tail.json
+lake exe window --emit-lean examples/ddp.json > /tmp/WindowReplay.lean
+lake env lean /tmp/WindowReplay.lean
+# Expected exit 1, denominator 12 instead of 5 at microbatch 0
+lake exe window examples/local-mean.json
+```
+
+The command reads one JSON file. Status 0 means accepted, 1 indicates a semantic mismatch and 2 indicates input, usage, I/O or proof-size errors. Reports use JSON on stdout. Proof mode writes Lean source on success and diagnostics to stderr on failure. Use plain integers up to 20 digits and files up to 16 MiB. Proof emission supports up to 16 microbatches, 64 samples and 64 tokens.
+
+- `world` and `accumulation` are positive. `start` is a zero-based aligned dataloader step below `total`. The window spans `min(accumulation, total - start)` steps. Supply exactly one batch per rank per step in step-major, then rank-major order.
+- `batches` contains lists of packed samples. Each sample is a list of `[token_id, completion]` pairs. The independent reference uses a successor only if its completion bit is true and it belongs to the same sample. The first token of each sample can never be a target. Empty batches and all-ignored ranks contribute zero.
+- `micros` records `step`, `rank`, logit-aligned `targets` (ignore = −100), active `count`, exact loss scale `numerator` and `denominator`, and backward `sync`. For a positive `global_count`, use the literal pair (world, global_count) and sync on the final step, even on empty ranks. An entirely [empty window](examples/empty.json) requires (0, 1), no synchronization and `update=false`. The [last window](examples/tail.json) has one step.
+
+[`normalized`](Packing/Accumulation.lean) proves equality with the mean over all active tokens for **any** rational-valued contribution per step, rank, logit and target. Instantiate it with a loss or each gradient coordinate. Both objectives return `none` on an empty window. The emitted certificate checks the supplied values by kernel reduction. The proof assumes identical per-token contributions, fixed parameters during accumulation, linear gradients and ordinary DDP averaging. Source data, window boundaries, capture fidelity, JSON parsing and framework execution are trusted. This model excludes floating-point error, autograd correctness, attention isolation, custom reduction hooks, clipping and optimizer updates. Each file is checked independently.
+
+Using the Python environment below, `PYTHON=.venv/bin/python ./scripts/check.sh --framework` also runs the [PyTorch Gloo capture](scripts/capture_ddp.py) and compares all four files byte for byte. It runs a float64 embedding model with summed cross entropy and DDP `no_sync`, comparing loss and all gradient entries against an independent single-process mean (absolute and relative tolerance 1e−12). The [incorrect scaling run](examples/local-mean.json) must differ in loss and maximum absolute gradient error by more than 1e−3.
+
 ## Try a capture
 
 Use Lean 4.35.0 via the pinned [toolchain](lean-toolchain). The default suite also needs Bash and Python 3.10+ with only the standard library.

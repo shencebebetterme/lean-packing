@@ -11,7 +11,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export PYTHONOPTIMIZE=0
 python="${PYTHON:-python3}"
 tmp=$(mktemp -d)
-trap 'rm -f "$tmp"/{Replay.lean,Tampered.lean,diagnostic,observed.json}; rmdir "$tmp"' EXIT
+trap 'rm -rf -- "$tmp"' EXIT
 
 lake --wfail build
 lake env lean -DwarningAsError=true tests/Audit.lean
@@ -33,4 +33,15 @@ if [[ ${1:-} == --framework ]]; then
     "$python" scripts/capture.py --sweep --out "$tmp/observed.json"
     cmp "$tmp/observed.json" examples/transformers.json
     echo "The captured collator, support and targets match the committed trace"
+fi
+
+lake env lean -DwarningAsError=true tests/WindowAudit.lean
+lake env leanchecker Packing.Accumulation Window
+"$python" tests/window.py
+if [[ ${1:-} == --framework ]]; then
+    mkdir "$tmp/ddp"
+    "$python" scripts/capture_ddp.py --out "$tmp/ddp"
+    for name in ddp empty tail local-mean; do
+        cmp "$tmp/ddp/$name.json" "examples/$name.json"
+    done
 fi

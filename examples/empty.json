@@ -1,0 +1,75 @@
+{
+  "world": 2,
+  "accumulation": 2,
+  "start": 2,
+  "total": 5,
+  "batches": [
+    [
+      [
+        [
+          1,
+          true
+        ]
+      ]
+    ],
+    [
+      [
+        [
+          2,
+          false
+        ],
+        [
+          3,
+          false
+        ]
+      ]
+    ],
+    [],
+    []
+  ],
+  "global_count": 0,
+  "update": false,
+  "micros": [
+    {
+      "step": 2,
+      "rank": 0,
+      "targets": [
+        -100
+      ],
+      "count": 0,
+      "numerator": 0,
+      "denominator": 1,
+      "sync": false
+    },
+    {
+      "step": 2,
+      "rank": 1,
+      "targets": [
+        -100,
+        -100
+      ],
+      "count": 0,
+      "numerator": 0,
+      "denominator": 1,
+      "sync": false
+    },
+    {
+      "step": 3,
+      "rank": 0,
+      "targets": [],
+      "count": 0,
+      "numerator": 0,
+      "denominator": 1,
+      "sync": false
+    },
+    {
+      "step": 3,
+      "rank": 1,
+      "targets": [],
+      "count": 0,
+      "numerator": 0,
+      "denominator": 1,
+      "sync": false
+    }
+  ]
+}

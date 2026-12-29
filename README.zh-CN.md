@@ -6,6 +6,30 @@
 
 即使位置编号已经重置，全局下三角注意力仍会读到前一个样本。即使注意力已隔离，损失也可能跨越样本边界。检查器分别核验这两处。
 
+## 梯度累积与 DDP 全局归一化
+
+独立的 [window 检查器](Window.lean)逐窗口核对梯度累积，支持打包后的提示词和回答掩码，以及最后不足一个窗口的情况。[双进程 CPU 记录](examples/ddp.json)中，四个微批次的有效目标数分别为 **3、0、1、1**。DDP 会对两个 rank 的梯度求平均，因此每个微批次的损失总和都应乘以 **2/5**。如果先对每个微批次求均值再平均，第一个微批次的系数就会变成 2/12，损失和梯度都会改变。
+
+```sh
+lake exe window examples/ddp.json
+lake exe window examples/empty.json
+lake exe window examples/tail.json
+lake exe window --emit-lean examples/ddp.json > /tmp/WindowReplay.lean
+lake env lean /tmp/WindowReplay.lean
+# 预期退出码 1，微批次 0 的分母实际为 12，应为 5
+lake exe window examples/local-mean.json
+```
+
+命令读取单个 JSON 文件。退出码 0 表示通过，1 表示语义不符，2 表示输入、用法、读写错误或超出证书限制。默认向标准输出写 JSON。证书模式成功时输出 Lean 源码，失败时向标准错误写诊断。仅使用最多 20 位的普通整数，文件上限 16 MiB。生成证书时最多支持 16 个微批次、64 个样本和 64 个 token。
+
+- `world` 和 `accumulation` 均为正数。`start` 是从零开始、按累积步数对齐且小于 `total` 的数据加载步。窗口长度为 `min(accumulation, total - start)`。先按步、再按 rank 排序，每一步的每个 rank 恰好一个微批次。
+- `batches` 的每个微批次包含一组打包样本。每个样本是一串 `[token_id, completion]`。独立参考计算只预测同一样本内且回答标志为真的后继 token。每个样本的首 token 都不参与预测。空批次和全部忽略的 rank 贡献为零。
+- `micros` 记录 `step`、`rank`、与 logit 对齐的 `targets`（忽略值为 −100）、有效数量 `count`、损失缩放分子 `numerator` 和分母 `denominator`，以及反向传播同步标志 `sync`。当 `global_count` 为正时，分子分母必须原样记录为 (world, global_count)，所有 rank 包括空 rank 仅在最后一步同步。[整窗为空](examples/empty.json)时要求 (0, 1)、不同步且 `update=false`。[最后一个窗口](examples/tail.json)仅有一步。
+
+[`normalized` 定理](Packing/Accumulation.lean)允许为每个步、rank、logit 和目标指定任意有理数贡献，证明分布式结果等于所有有效 token 的均值。贡献可取损失或任意梯度坐标，空窗口两边均返回 `none`。生成的证书由 Lean 内核计算核验输入值。证明假设逐 token 贡献相同、累积期间参数固定、梯度线性相加且 DDP 标准求平均。信任源数据、窗口边界、采集过程、JSON 解析和框架执行。此模型不覆盖浮点误差、自动微分正确性、注意力隔离、自定义规约、裁剪或优化器更新。各文件独立核验。
+
+使用下文的 Python 环境执行 `PYTHON=.venv/bin/python ./scripts/check.sh --framework`，会运行 [PyTorch Gloo 采集](scripts/capture_ddp.py)并逐字节比对四条记录。脚本使用 float64 嵌入模型、求和交叉熵和 DDP `no_sync`，对照独立单机均值的损失和全部梯度元素，绝对和相对容差均为 1e−12。[错误缩放实验](examples/local-mean.json)要求损失绝对误差与最大梯度绝对误差都大于 1e−3。
+
 ## 先看一条真实记录
 
 项目[固定工具链](lean-toolchain)为 Lean 4.35.0。默认测试还需要 Bash 和 Python 3.10 以上版本，只用 Python 标准库。

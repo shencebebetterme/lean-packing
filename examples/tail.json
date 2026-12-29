@@ -1,0 +1,60 @@
+{
+  "world": 2,
+  "accumulation": 2,
+  "start": 4,
+  "total": 5,
+  "batches": [
+    [
+      [
+        [
+          0,
+          false
+        ],
+        [
+          1,
+          true
+        ],
+        [
+          4,
+          true
+        ]
+      ]
+    ],
+    [
+      [
+        [
+          7,
+          false
+        ]
+      ]
+    ]
+  ],
+  "global_count": 2,
+  "update": true,
+  "micros": [
+    {
+      "step": 4,
+      "rank": 0,
+      "targets": [
+        1,
+        4,
+        -100
+      ],
+      "count": 2,
+      "numerator": 2,
+      "denominator": 2,
+      "sync": true
+    },
+    {
+      "step": 4,
+      "rank": 1,
+      "targets": [
+        -100
+      ],
+      "count": 0,
+      "numerator": 2,
+      "denominator": 2,
+      "sync": true
+    }
+  ]
+}

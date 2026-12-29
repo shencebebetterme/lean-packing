@@ -1,6 +1,6 @@
 name = "lean-seq-packing"
 version = "0.1.0"
-defaultTargets = ["Packing", "packing"]
+defaultTargets = ["window", "Packing", "packing"]
 
 [leanOptions]
 warningAsError = true
@@ -11,3 +11,7 @@ name = "Packing"
 [[lean_exe]]
 name = "packing"
 root = "Main"
+
+[[lean_exe]]
+name = "window"
+root = "Window"
