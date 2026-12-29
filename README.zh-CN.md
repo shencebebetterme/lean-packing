@@ -1,6 +1,6 @@
-# lean-packing
+# Lean Sequence Packing · 训练序列打包
 
-[English](README.md) · [项目目录](https://github.com/shencebebetterme/lean-portfolio)
+[English](README.md) · [Lean 项目目录](https://github.com/shencebebetterme/lean-portfolio/blob/main/README.zh-CN.md)
 
 把多个样本拼成一条长序列后，每个位置能看到的 token 和该预测的目标，还与逐样本训练一致吗？这个 Lean 4 项目为一种无填充的因果语言模型训练配置证明了这项性质，并提供了检查真实训练数据记录的命令行工具。
 

@@ -1,4 +1,4 @@
-name = "lean-packing"
+name = "lean-seq-packing"
 version = "0.1.0"
 defaultTargets = ["Packing", "packing"]
 

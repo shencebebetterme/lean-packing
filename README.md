@@ -1,6 +1,6 @@
-# lean-packing
+# Lean Sequence Packing
 
-[中文](README.zh-CN.md) · [Project directory](https://github.com/shencebebetterme/lean-portfolio)
+[中文](README.zh-CN.md) · [Lean Portfolio](https://github.com/shencebebetterme/lean-portfolio)
 
 Does a packed causal LM batch expose exactly the same token prefixes and prediction targets as training each sample separately? This Lean 4 project proves that property for a padding-free profile and checks concrete captures from a training pipeline.
 
