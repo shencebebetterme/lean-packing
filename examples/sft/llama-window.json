@@ -1,0 +1,197 @@
+{
+  "world": 2,
+  "accumulation": 2,
+  "start": 0,
+  "total": 2,
+  "batches": [
+    [
+      [
+        [
+          3,
+          false
+        ],
+        [
+          9,
+          false
+        ],
+        [
+          8,
+          false
+        ],
+        [
+          7,
+          false
+        ],
+        [
+          6,
+          false
+        ],
+        [
+          5,
+          false
+        ],
+        [
+          4,
+          true
+        ],
+        [
+          3,
+          true
+        ]
+      ]
+    ],
+    [
+      [
+        [
+          12,
+          false
+        ],
+        [
+          11,
+          true
+        ],
+        [
+          3,
+          true
+        ],
+        [
+          10,
+          false
+        ],
+        [
+          4,
+          true
+        ],
+        [
+          9,
+          true
+        ]
+      ],
+      [
+        [
+          6,
+          true
+        ],
+        [
+          5,
+          false
+        ]
+      ]
+    ],
+    [
+      [
+        [
+          6,
+          false
+        ],
+        [
+          10,
+          false
+        ],
+        [
+          3,
+          true
+        ],
+        [
+          4,
+          true
+        ],
+        [
+          7,
+          false
+        ]
+      ],
+      [
+        [
+          6,
+          false
+        ],
+        [
+          8,
+          false
+        ],
+        [
+          4,
+          true
+        ]
+      ]
+    ],
+    [
+      [
+        [
+          9,
+          true
+        ]
+      ]
+    ]
+  ],
+  "global_count": 9,
+  "update": true,
+  "micros": [
+    {
+      "step": 0,
+      "rank": 0,
+      "targets": [
+        -100,
+        -100,
+        -100,
+        -100,
+        -100,
+        4,
+        3,
+        -100
+      ],
+      "count": 2,
+      "numerator": 2,
+      "denominator": 9,
+      "sync": false
+    },
+    {
+      "step": 0,
+      "rank": 1,
+      "targets": [
+        11,
+        3,
+        -100,
+        4,
+        9,
+        -100,
+        -100,
+        -100
+      ],
+      "count": 4,
+      "numerator": 2,
+      "denominator": 9,
+      "sync": false
+    },
+    {
+      "step": 1,
+      "rank": 0,
+      "targets": [
+        -100,
+        3,
+        4,
+        -100,
+        -100,
+        -100,
+        4,
+        -100
+      ],
+      "count": 3,
+      "numerator": 2,
+      "denominator": 9,
+      "sync": true
+    },
+    {
+      "step": 1,
+      "rank": 1,
+      "targets": [
+        -100
+      ],
+      "count": 0,
+      "numerator": 2,
+      "denominator": 9,
+      "sync": true
+    }
+  ]
+}

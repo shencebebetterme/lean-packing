@@ -1,0 +1,18 @@
+[
+  {
+    "prompt": [
+      {"role": "user", "content": "red"},
+      {"role": "assistant", "content": "blue"},
+      {"role": "user", "content": "next"}
+    ],
+    "completion": [{"role": "assistant", "content": "blue red"}]
+  },
+  {
+    "prompt": [{"role": "user", "content": "choose"}],
+    "completion": [{"role": "assistant", "content": "small"}]
+  },
+  {
+    "prompt": [{"role": "user", "content": "red blue"}],
+    "completion": [{"role": "assistant", "content": "both"}]
+  }
+]

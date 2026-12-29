@@ -1,0 +1,109 @@
+{
+  "samples": [
+    {
+      "input_ids": [
+        6,
+        8,
+        4
+      ],
+      "completion_mask": [
+        0,
+        0,
+        1
+      ],
+      "assistant_masks": [
+        0,
+        1,
+        1
+      ]
+    },
+    {
+      "input_ids": [
+        12,
+        11,
+        3,
+        10,
+        4,
+        9
+      ],
+      "completion_mask": [
+        0,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "assistant_masks": [
+        0,
+        1,
+        1,
+        0,
+        1,
+        1
+      ]
+    },
+    {
+      "input_ids": [
+        9
+      ],
+      "completion_mask": [
+        1
+      ],
+      "assistant_masks": [
+        1
+      ]
+    },
+    {
+      "input_ids": [
+        6,
+        10,
+        3,
+        4,
+        7
+      ],
+      "completion_mask": [
+        0,
+        0,
+        1,
+        1,
+        1
+      ],
+      "assistant_masks": [
+        0,
+        1,
+        1,
+        1,
+        0
+      ]
+    },
+    {
+      "input_ids": [
+        6,
+        5
+      ],
+      "completion_mask": [
+        1,
+        1
+      ],
+      "assistant_masks": [
+        1,
+        0
+      ]
+    }
+  ],
+  "bins": [
+    [
+      1,
+      4
+    ],
+    [
+      3,
+      0
+    ],
+    [
+      2
+    ]
+  ],
+  "max_length": 8
+}

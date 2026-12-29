@@ -1,5 +1,7 @@
 import Lean.Data.Json
 import Packing.Accumulation
+import Packing.SFT.Json
+import Packing.SFT.Distributed
 
 open Lean Packing.Accumulation
 namespace WindowCLI
@@ -93,13 +95,59 @@ def run (path : String) (emit : Bool) : IO UInt32 := do
         ("steps", size w), ("world", w.world)])
     return 0
 
+private def joinedReplay (src : Packing.SFT.Source) (t : Packing.SFT.Trace)
+    (w : Window) (o : Observation) : String :=
+  let decl := fun name typeName value =>
+    "def " ++ name ++ " : " ++ typeName ++ " :=\n  " ++
+    (value : String).replace "\n" "\n  " ++ "\n"
+  "import Packing.SFT.Distributed\nopen Packing Packing.Accumulation\nnamespace JoinedReplay\n" ++
+  "set_option maxRecDepth 8192\nset_option maxHeartbeats 4000000\n" ++
+  decl "src" "SFT.Source" (reprStr src) ++ decl "sft" "SFT.Trace" (reprStr t) ++
+  decl "window" "Window" (reprStr w) ++ decl "ddp" "Observation" (reprStr o) ++
+  "theorem accepted : SFT.checkWindow src sft window ddp = true := by decide\n" ++
+  "theorem aligned : (ddp.micros.map Micro.targets).flatten = sft.shiftedLabels :=\n" ++
+  "  SFT.window_targets accepted\n" ++
+  "theorem normalizedLoss (f : Contribution) : distributed window ddp f = reference window f :=\n" ++
+  "  (SFT.window_equivalence accepted).2.2.2.2 f\n" ++
+  "theorem endToEnd (score : Event → Rat) :\n" ++
+  "    distributed window ddp (SFT.contribution src sft window score) =\n" ++
+  "      SFT.independentMean score src.samples := SFT.distributed_equivalence score accepted\n" ++
+  "#print axioms aligned\n#print axioms normalizedLoss\n#print axioms endToEnd\nend JoinedReplay\n"
+
+/-- Both traces must pass their own checker and refer to identical ordered bins. -/
+def runJoined (sftPath windowPath : String) (emit : Bool) : IO UInt32 := do
+  let report := fun (j : Json) => if emit then IO.eprintln j.compress else IO.println j.compress
+  let .ok (src, t) := Packing.SFT.decode (← IO.FS.readFile sftPath)
+    | report (error "malformed_sft"); return 2
+  let .ok (w, o) := decode (← IO.FS.readFile windowPath)
+    | report (error "malformed_window"); return 2
+  unless Packing.SFT.checkWindow src t w o do
+    unless Packing.SFT.check src t do report (error "invalid_sft"); return 1
+    unless check w o do report (diagnose w o); return 1
+    let expected := src.batches
+    let i := (List.zipWith (· == ·) w.batches expected).findIdx (!·)
+    report (Json.mkObj [("valid", false), ("error", "source_mismatch"), ("micro", i)])
+    return 1
+  if emit then
+    if w.batches.length > 16 || t.inputIds.length > 64 then
+      report (error "joined proof limit: 16 microbatches and 64 tokens")
+      return 2
+    IO.print (joinedReplay src t w o)
+  else
+    report (Json.mkObj [("valid", true), ("global_count", o.globalCount), ("update", o.update),
+      ("steps", size w), ("world", w.world),
+      ("bin_supervised", toJson (Packing.SFT.binSupervised src))])
+  return 0
+
 end WindowCLI
 
 def main (args : List String) : IO UInt32 := do
-  let usage := "window [--emit-lean] FILE.json"
+  let usage := "window [--emit-lean] [--sft SFT.json] WINDOW.json"
   try
     match args with
     | ["--help"] => IO.println usage; return 0
+    | ["--emit-lean", "--sft", sft, path] => WindowCLI.runJoined sft path true
+    | ["--sft", sft, path] => WindowCLI.runJoined sft path false
     | ["--emit-lean", path] => WindowCLI.run path true
     | [path] => WindowCLI.run path false
     | _ => IO.eprintln usage; return 2

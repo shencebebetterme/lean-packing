@@ -6,6 +6,22 @@ Does a packed causal LM batch expose exactly the same token prefixes and predict
 
 A position reset alone can still leave a global attention triangle. A correct attention mask can still leave a loss term across a sample boundary. The checker examines both.
 
+## Selective supervision with TRL and Llama
+
+In the [captured batch](examples/sft/trl.json), TRL reorders five examples into three bins of eight tokens or fewer. Only **7 of 17** positions predict a target. A prompt can supply the context for a prediction even when its own label is ignored. The next token must belong to the same example and pass both the completion and assistant masks.
+
+```sh
+lake exe packing --sft examples/sft/trl.json
+lake exe packing --sft examples/sft/chat.json
+lake exe window --sft examples/sft/llama-batch.json examples/sft/llama-window.json
+# Expected exit 1. Query 6 sees keys from a previous sample.
+lake exe packing --sft examples/sft/all-ones.json
+```
+
+The [all-ones control](examples/sft/all-ones.json) adds a 2D attention mask. In the pinned CPU Llama run, the positions and labels stay correct, but all 21 parameter tensors receive different gradients. The [position proof](Packing/SFT/Positions.lean) explains how the model recovers sample indices when the mask is absent.
+
+The [joined proof](Packing/SFT/Distributed.lean) follows each active prediction through packing, rank assignment and global normalization. It proves equality with the mean over active tokens in the original samples for any exact rational score of an event. The [SFT guide](docs/SFT.md) covers the JSON interface, eight controlled failures from model runs, kernel replay, the two-rank CPU experiment and the optional `./scripts/check.sh --sft` suite.
+
 ## Gradient accumulation across DDP ranks
 
 The separate [window checker](Window.lean) checks one full or final partial window, including packed prompt/completion masks. The [two-rank CPU capture](examples/ddp.json) has active target counts **3, 0, 1, 1**. DDP averages gradients across two ranks. Each local summed loss therefore uses a multiplier of **2/5**. Averaging microbatch means instead gives the first microbatch a multiplier of 2/12 and changes both loss and gradient.
@@ -26,11 +42,11 @@ The command reads one JSON file. Status 0 means accepted, 1 indicates a semantic
 - `batches` contains lists of packed samples. Each sample is a list of `[token_id, completion]` pairs. The independent reference uses a successor only if its completion bit is true and it belongs to the same sample. The first token of each sample can never be a target. Empty batches and all-ignored ranks contribute zero.
 - `micros` records `step`, `rank`, logit-aligned `targets` (ignore = −100), active `count`, exact loss scale `numerator` and `denominator`, and backward `sync`. For a positive `global_count`, use the literal pair (world, global_count) and sync on the final step, even on empty ranks. An entirely [empty window](examples/empty.json) requires (0, 1), no synchronization and `update=false`. The [last window](examples/tail.json) has one step.
 
-[`normalized`](Packing/Accumulation.lean) proves equality with the mean over all active tokens for **any** rational-valued contribution per step, rank, logit and target. Instantiate it with a loss or each gradient coordinate. Both objectives return `none` on an empty window. The emitted certificate checks the supplied values by kernel reduction. The proof assumes identical per-token contributions, fixed parameters during accumulation, linear gradients and ordinary DDP averaging. Source data, window boundaries, capture fidelity, JSON parsing and framework execution are trusted. This model excludes floating-point error, autograd correctness, attention isolation, custom reduction hooks, clipping and optimizer updates. Each file is checked independently.
+[`normalized`](Packing/Accumulation.lean) proves equality with the mean over all active tokens for **any** rational-valued contribution per step, rank, logit and target. Instantiate it with a loss or each gradient coordinate. Both objectives return `none` on an empty window. The emitted certificate checks the supplied values by kernel reduction. The proof assumes identical per-token contributions, fixed parameters during accumulation, linear gradients and ordinary DDP averaging. Source data, window boundaries, capture fidelity, JSON parsing and framework execution are trusted. This model excludes floating-point error, autograd correctness, attention isolation, custom reduction hooks, clipping and optimizer updates. Use the joined SFT mode above to check the source tokens, mask intersection and attention as well.
 
 Using the Python environment below, `PYTHON=.venv/bin/python ./scripts/check.sh --framework` also runs the [PyTorch Gloo capture](scripts/capture_ddp.py) and compares all four files byte for byte. It runs a float64 embedding model with summed cross entropy and DDP `no_sync`, comparing loss and all gradient entries against an independent single-process mean (absolute and relative tolerance 1e−12). The [incorrect scaling run](examples/local-mean.json) must differ in loss and maximum absolute gradient error by more than 1e−3.
 
-## Try a capture
+## Try a fully supervised capture
 
 Use Lean 4.35.0 via the pinned [toolchain](lean-toolchain). The default suite also needs Bash and Python 3.10+ with only the standard library.
 
@@ -89,7 +105,7 @@ lake exe packing --emit-lean examples/transformers.json > /tmp/PackingReplay.lea
 lake env lean /tmp/PackingReplay.lean
 ```
 
-## Capture format and scope
+## Full-supervision format and scope
 
 The source rows are part of the evidence. A trace with matching flat token IDs and a different partition must fail. Keep the source rows independent of the packed result.
 
@@ -105,7 +121,7 @@ The source rows are part of the evidence. A trace with matching flat token IDs a
 
 The `batch` object uses [Transformers’ flattening collator](https://huggingface.co/docs/transformers/en/main_classes/data_collator#transformers.DataCollatorWithFlattening) with optional metadata enabled. `samples` and `trace` are local capture fields. The cumulative lengths correspond to the `cu_seqlens_q/k` convention of [FlashAttention’s variable-length interface](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/flash_attn/flash_attn_interface.py#L1321-L1372) for equal Q/K lengths, causal self-attention and unlimited context.
 
-The proof starts from typed values. The JSON adapter, capture provenance, tensor dtypes and actual kernels are outside the proof. The mask representation requires contiguous causal support. Validate that property before recording the first key. A minimum index cannot encode holes. Excluded cases include padding, custom prompt masks, supplied pre-shifted labels, sliding windows and unequal Q/K lengths. The proof does not cover GPU execution, numerical rounding, stochastic layers, model weights or optimizer updates.
+The proof starts from typed values. The JSON adapter, capture provenance, tensor dtypes and actual kernels are outside the proof. The mask representation requires contiguous causal support. Validate that property before recording the first key. A minimum index cannot encode holes. This full-supervision mode excludes padding, custom prompt masks, supplied pre-shifted labels, sliding windows and unequal Q/K lengths. The proof does not cover GPU execution, numerical rounding, stochastic layers, model weights or optimizer updates.
 
 ## CLI and local validation
 

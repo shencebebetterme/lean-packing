@@ -9,6 +9,21 @@ import Main
 #print axioms Packing.sample_noninterference
 #print axioms Packing.fold_equivalence
 
+#print axioms Packing.SFT.covers_eq_sorted
+#print axioms Packing.SFT.packing_equivalence
+#print axioms Packing.SFT.event_permutation
+#print axioms Packing.SFT.checked_active_iff
+#print axioms Packing.SFT.checked_loss_edge
+#print axioms Packing.SFT.source_count
+#print axioms Packing.SFT.objective_equivalence
+#print axioms Packing.SFT.accumulation_equivalence
+#print axioms Packing.SFT.dense_equivalence
+#print axioms Packing.SFT.checked_position_scan
+#print axioms Packing.SFT.checked_visible_iff_inferred
+#print axioms Packing.SFT.global_causal_leak
+#print axioms Packing.SFT.window_equivalence
+#print axioms Packing.SFT.distributed_equivalence
+
 open Lean in
 run_cmd do
   let header := (← getEnv).header

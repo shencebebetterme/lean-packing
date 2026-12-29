@@ -6,6 +6,22 @@
 
 即使位置编号已经重置，全局下三角注意力仍会读到前一个样本。即使注意力已隔离，损失也可能跨越样本边界。检查器分别核验这两处。
 
+## 用 TRL 和 Llama 检查选择性监督
+
+[实采批次](examples/sft/trl.json)里，TRL 把 5 条样本重排为 3 个最多含 8 个 token 的分组。17 个位置里只有 **7 个有效预测**。提示词本身的标签虽然被忽略，仍可为预测提供上下文。当前 logit 的监督由**下一 token** 决定，要求它属于同一样本，并同时通过回答掩码和助手掩码。
+
+```sh
+lake exe packing --sft examples/sft/trl.json
+lake exe packing --sft examples/sft/chat.json
+lake exe window --sft examples/sft/llama-batch.json examples/sft/llama-window.json
+# 预期退出码 1，查询 6 能读到上一条样本
+lake exe packing --sft examples/sft/all-ones.json
+```
+
+[全 1 掩码反例](examples/sft/all-ones.json)只多传入一个二维注意力掩码。固定版本的 CPU Llama 中，位置和标签仍然正确，21 个参数张量的梯度却全部发生了变化。[位置推导证明](Packing/SFT/Positions.lean)解释了模型在不传该掩码时如何恢复样本编号。
+
+[联合证明](Packing/SFT/Distributed.lean)追踪每一个有效预测从打包、分配给 rank 到全局归一化的过程。对事件的任意精确有理数评分，它证明最终结果等于按原始样本独立计算的有效 token 均值。详见 [SFT 指南](docs/SFT.zh-CN.md)，包含 JSON 接口、8 个实际执行的反例、内核回放、双进程 CPU 实验和可选的 `./scripts/check.sh --sft` 测试。
+
 ## 梯度累积与 DDP 全局归一化
 
 独立的 [window 检查器](Window.lean)逐窗口核对梯度累积，支持打包后的提示词和回答掩码，以及最后不足一个窗口的情况。[双进程 CPU 记录](examples/ddp.json)中，四个微批次的有效目标数分别为 **3、0、1、1**。DDP 会对两个 rank 的梯度求平均，因此每个微批次的损失总和都应乘以 **2/5**。如果先对每个微批次求均值再平均，第一个微批次的系数就会变成 2/12，损失和梯度都会改变。
@@ -26,11 +42,11 @@ lake exe window examples/local-mean.json
 - `batches` 的每个微批次包含一组打包样本。每个样本是一串 `[token_id, completion]`。独立参考计算只预测同一样本内且回答标志为真的后继 token。每个样本的首 token 都不参与预测。空批次和全部忽略的 rank 贡献为零。
 - `micros` 记录 `step`、`rank`、与 logit 对齐的 `targets`（忽略值为 −100）、有效数量 `count`、损失缩放分子 `numerator` 和分母 `denominator`，以及反向传播同步标志 `sync`。当 `global_count` 为正时，分子分母必须原样记录为 (world, global_count)，所有 rank 包括空 rank 仅在最后一步同步。[整窗为空](examples/empty.json)时要求 (0, 1)、不同步且 `update=false`。[最后一个窗口](examples/tail.json)仅有一步。
 
-[`normalized` 定理](Packing/Accumulation.lean)允许为每个步、rank、logit 和目标指定任意有理数贡献，证明分布式结果等于所有有效 token 的均值。贡献可取损失或任意梯度坐标，空窗口两边均返回 `none`。生成的证书由 Lean 内核计算核验输入值。证明假设逐 token 贡献相同、累积期间参数固定、梯度线性相加且 DDP 标准求平均。信任源数据、窗口边界、采集过程、JSON 解析和框架执行。此模型不覆盖浮点误差、自动微分正确性、注意力隔离、自定义规约、裁剪或优化器更新。各文件独立核验。
+[`normalized` 定理](Packing/Accumulation.lean)允许为每个步、rank、logit 和目标指定任意有理数贡献，证明分布式结果等于所有有效 token 的均值。贡献可取损失或任意梯度坐标，空窗口两边均返回 `none`。生成的证书由 Lean 内核计算核验输入值。证明假设逐 token 贡献相同、累积期间参数固定、梯度线性相加且 DDP 标准求平均。信任源数据、窗口边界、采集过程、JSON 解析和框架执行。此模型不覆盖浮点误差、自动微分正确性、注意力隔离、自定义规约、裁剪或优化器更新。使用上面的 SFT 联合模式还可核对源 token、掩码交集和注意力。
 
 使用下文的 Python 环境执行 `PYTHON=.venv/bin/python ./scripts/check.sh --framework`，会运行 [PyTorch Gloo 采集](scripts/capture_ddp.py)并逐字节比对四条记录。脚本使用 float64 嵌入模型、求和交叉熵和 DDP `no_sync`，对照独立单机均值的损失和全部梯度元素，绝对和相对容差均为 1e−12。[错误缩放实验](examples/local-mean.json)要求损失绝对误差与最大梯度绝对误差都大于 1e−3。
 
-## 先看一条真实记录
+## 查看完整监督的实采记录
 
 项目[固定工具链](lean-toolchain)为 Lean 4.35.0。默认测试还需要 Bash 和 Python 3.10 以上版本，只用 Python 标准库。
 
@@ -89,7 +105,7 @@ lake exe packing --emit-lean examples/transformers.json > /tmp/PackingReplay.lea
 lake env lean /tmp/PackingReplay.lean
 ```
 
-## 记录格式和适用范围
+## 完整监督的记录格式和适用范围
 
 原始样本是核验依据之一。即使拼接结果的 token 完全相同，只要分段与原始样本不一致，检查就会失败。请独立保留原始样本，避免从待检查的分段反推输入。
 
@@ -105,7 +121,7 @@ lake env lean /tmp/PackingReplay.lean
 
 `batch` 采用 [Transformers 拼接整理器](https://huggingface.co/docs/transformers/en/main_classes/data_collator#transformers.DataCollatorWithFlattening)启用可选元数据后的格式。`samples` 和 `trace` 是本项目的采集字段。累计长度对应 [FlashAttention 变长接口](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/flash_attn/flash_attn_interface.py#L1321-L1372)的 `cu_seqlens_q/k` 约定，采用等长 Q/K、无限上下文的因果自注意力。
 
-证明从有类型的 Lean 数据开始。JSON 转换、采集来源是否可信、原始张量类型和实际运行的内核都在证明范围之外。记录首个可见键之前，必须先验证可见区间连续，单独记录最小下标无法表达中间缺失的键。本项目未覆盖填充、自定义提示词掩码、预先移位的标签、滑动窗口、Q/K 长度不等的情形，也未证明 GPU 执行、数值舍入、随机层、模型权重或优化器更新。
+证明从有类型的 Lean 数据开始。JSON 转换、采集来源是否可信、原始张量类型和实际运行的内核都在证明范围之外。记录首个可见键之前，必须先验证可见区间连续，单独记录最小下标无法表达中间缺失的键。完整监督模式未覆盖填充、自定义提示词掩码、预先移位的标签、滑动窗口、Q/K 长度不等的情形，也未证明 GPU 执行、数值舍入、随机层、模型权重或优化器更新。
 
 ## 命令行和本地验证
 
