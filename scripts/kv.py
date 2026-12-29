@@ -26,7 +26,8 @@ STEP = dict(token=N, kv=CELL, logits=[Z])
 SOURCE = dict(prompt=N, steps=[STEP])
 QUERY = dict(token=N, position=N, slot=N, reads=[[N]], logits=[Z])
 ROW = dict(request=N, parent=PARENT, queries=[QUERY], cache=[CELL])
-FRAME = dict(width=N, rows=[ROW])
+GATHER = dict(key=[[N]], value=[[N]])
+FRAME = dict(width=N, rows=[ROW], gathers=[GATHER])
 TRACE = dict(layers=N, headDim=N, vocab=N, requests=[SOURCE], frames=[FRAME])
 
 
@@ -89,6 +90,25 @@ def load(raw):
 
 class InvalidShape(Exception):
     pass
+
+
+def gather_failure(t):
+    """Called after shape checks. Reconstruct routes from request IDs, independent of row.parent."""
+    previous = []
+    for turn, frame in enumerate(t["frames"]):
+        order = [r["request"] for r in frame["rows"]]
+        calls = [] if turn == 0 else [[previous.index(i) for i in order]]
+        operations = frame["gathers"]
+        if len(operations) != t["layers"]:
+            return dict(error="gather_layers", first=dict(frame=turn, layer=min(len(operations), t["layers"]),
+                                                         actual=len(operations), expected=t["layers"]))
+        for layer, pair in enumerate(operations):
+            for field in ("key", "value"):
+                if pair[field] != calls:
+                    return dict(error="layer_gather", first=dict(frame=turn, layer=layer, field=field,
+                                                                actual=pair[field], expected=calls))
+        previous = order
+    return {}
 
 
 def diagnose(t):
@@ -186,17 +206,55 @@ def diagnose(t):
                         stats["logit_changes"] += 1
         previous, past = rows, stop
     require(all(past >= pads[i] + len(s["steps"]) for i, s in enumerate(sources)), "incomplete")
-    return dict(valid=not first_error, **stats, **first_error, **divergent)
+    # Retain the original visible fault (e.g. cache_history) when the
+    # operation and the tensors disagree. Equal tensors can still fail.
+    failure = first_error or gather_failure(t)
+    return dict(valid=not failure, **stats, **failure, **divergent)
 
 
-def certificate(header, sample, report):
+def gather_refusal(problem):
+    """Pin the observed call vectors as well as the semantic refusal."""
+    where = problem["first"]
+    turn, layer = where["frame"], where["layer"]
+    frame = f"sample.frames[{turn}]"
+    claim = ""
+    if problem["error"] == "layer_gather":
+        field = where["field"]  # one of two fixed projection names
+        claim += f"""
+
+theorem observedGather : {frame}.gathers[{layer}].{field} = {where["actual"]} :=
+  by decide +kernel
+
+theorem plannedGather : (Packing.KV.expectedGather sample {turn} {frame}).{field} =
+    {where["expected"]} := by decide +kernel"""
+    return claim + f"""
+
+theorem notRouted : ¬Packing.KV.Routed sample := by
+  intro h
+  exact absurd (h {turn} {frame} rfl {layer}) (by decide +kernel)"""
+
+
+def certificate(header, sample, report, trace):
     claim = """theorem checked : Packing.KV.check sample = true := by decide +kernel
 
 theorem result : ∀ i s, sample.requests[i]? = some s →
     Packing.KV.stream sample i = Packing.KV.independent sample.layers s :=
-  Packing.KV.decode_equivalence checked""" if report["valid"] else (
+  Packing.KV.decode_equivalence checked
+
+theorem routed : Packing.KV.Routed sample := Packing.KV.routed checked
+
+theorem origins : Packing.KV.Origins sample := Packing.KV.origins checked""" if report["valid"] else (
         "theorem rejected : Packing.KV.check sample = false := by decide +kernel")
     if "logits" in report:
+        problem = gather_failure(trace)
+        if problem:
+            claim += gather_refusal(problem)
+            if report.get("error") in ("gather_layers", "layer_gather"):
+                claim += """
+
+theorem sameEvents : sample.requests.zipIdx.all (fun (s, i) =>
+    decide (Packing.KV.stream sample i = Packing.KV.independent sample.layers s)) = true :=
+  by decide +kernel"""
         fields = ("requests", "frames", "layers", "queries", "cache_words",
                   "logits", "logit_changes", "greedy_changes")
         metrics = ", ".join(str(report[k]) for k in fields)
@@ -258,7 +316,7 @@ def run(args):
         report = diagnose(trace)
     except InvalidShape as exc:
         report = dict(valid=False, **exc.args[0])
-    proof = certificate(header, term, report)
+    proof = certificate(header, term, report, trace)
     if args.verify and supplied != proof:
         raise ValueError("certificate mismatch")
     replay(proof)

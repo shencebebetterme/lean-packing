@@ -19,6 +19,9 @@ CASES = {
     "stale": (10, 352, 40, "cache_history"),
     "hole": (10, 352, 22, "attention_support"),
     "positions": (10, 352, 0, "position"),
+    "equal": (4, 96, 0, None),
+    "skipped": (4, 96, 0, "layer_gather"),
+    "wrong": (4, 96, 0, "layer_gather"),
 }
 
 
@@ -45,7 +48,16 @@ def fixtures(tmp):
         assert "theorem measured" in source
         assert ("theorem rejected" if status else "Packing.KV.decode_equivalence checked") in source
         assert result["greedy_reference"]
-        assert ("theorem discrepancy" if status else "theorem generated") in source
+        if not status:
+            assert all(f"theorem {lemma}" in source for lemma in ("generated", "routed", "origins"))
+        elif error == "layer_gather":
+            assert "theorem sameEvents" in source and "theorem discrepancy" not in source
+            actual = [] if name == "skipped" else [[0, 1]]
+            assert result["first"] == dict(frame=1, layer=1, field="key", actual=actual, expected=[[1, 0]])
+        else:
+            assert "theorem discrepancy" in source
+        if name in ("stale", "skipped", "wrong"):
+            assert all(f"theorem {lemma}" in source for lemma in ("observedGather", "plannedGather", "notRouted"))
         assert result.get("error") == error and result["valid"] is (error is None)
         assert result["queries"] == queries and result["logits"] == 8 * queries
         assert result["logit_changes"] == changes and result["greedy_changes"] == 0
@@ -75,7 +87,7 @@ def fixtures(tmp):
     module.write_text("\n".join(script))
     subprocess.run(["lake", "env", "lean", "--trust=0", "-s64000", "-DwarningAsError=true", module],
                    cwd=ROOT, check=True, timeout=180)
-    print("KV replay passed both CPU observations, three signed refusals, rescheduling and a future-key edit.")
+    print("KV replay checked three successes, five refusals, rescheduling and a future-key edit.")
 
 
 def tampering(tmp):
@@ -130,7 +142,7 @@ def semantic(tmp):
     s = dict(token=0, kv=cell, logits=[-1, -1])
     row = dict(request=0, parent=None, queries=[q], cache=[cell])
     t = dict(layers=1, headDim=1, vocab=2, requests=[dict(prompt=1, steps=[s])],
-             frames=[dict(width=1, rows=[row])])
+             frames=[dict(width=1, rows=[row], gathers=[dict(key=[], value=[])])])
     path = tmp / "tiny.json"
     path.write_text(json.dumps(t))
     assert cli(0, path)["queries"] == 1
@@ -138,7 +150,8 @@ def semantic(tmp):
     # On a teacher-forced second token the general cache contract holds
     # but the greedy corollary does not apply (index 0 wins this tie).
     follow = dict(q, token=1, position=1, slot=1, reads=[[0, 1]])
-    t["frames"].append(dict(width=1, rows=[dict(request=0, parent=0, cache=[cell, cell], queries=[follow])]))
+    t["frames"].append(dict(width=1, gathers=[dict(key=[[0]], value=[[0]])],
+                            rows=[dict(request=0, parent=0, cache=[cell, cell], queries=[follow])]))
     t["requests"][0]["steps"].append(dict(s, token=1))
     path.write_text(json.dumps(t))
     proof = tmp / "forced.lean"
@@ -170,6 +183,38 @@ def semantic(tmp):
         assert report["error"] == label, (report, label)
 
 
+def routes(tmp):
+    """All scalar measurements, views and scheduler indices stay unchanged."""
+    good = json.loads((CAPTURES / "equal.json").read_bytes())
+    path = tmp / "fault.json"
+    for name in ("skipped", "wrong"):
+        bad = json.loads((CAPTURES / f"{name}.json").read_bytes())
+        bad["frames"][1]["gathers"][1] = good["frames"][1]["gathers"][1]
+        assert bad == good
+
+    for i, (turn, edit, reason) in enumerate([
+        (1, lambda g: g.pop(), "gather_layers"),
+        (1, lambda g: g.append(g[0]), "gather_layers"),
+        (0, lambda g: g[0].update(key=[[0, 1]]), "layer_gather"),
+        (1, lambda g: g[1].update(value=[]), "layer_gather"),
+        (1, lambda g: g[0].update(value=[[1, 1]]), "layer_gather"),
+        (1, lambda g: g[1].update(key=[[1, 0], [0, 1]]), "layer_gather"),
+        (1, lambda g: g[0].update(key=[[1]]), "layer_gather"),
+        (1, lambda g: g[0].update(value=[[1, 0, 1]]), "layer_gather"),
+        (1, lambda g: g[1].update(key=[[1, 2]]), "layer_gather"),
+    ]):
+        changed = deepcopy(good)
+        edit(changed["frames"][turn]["gathers"])
+        path.write_text(json.dumps(changed))
+        proof = tmp / f"Route{i}.lean"
+        report = cli(1, path, "--write", proof)
+        assert report["error"] == reason and report["first"]["frame"] == turn
+        assert report["logit_changes"] == report["greedy_changes"] == 0
+        assert "theorem notRouted" in proof.read_text() and "theorem sameEvents" in proof.read_text()
+        assert cli(1, path, "--verify", proof) == report
+        mismatch(path, tmp / "equal.lean")
+
+
 def malformed(tmp):
     good = (CAPTURES / "swap.json").read_bytes()
     path = tmp / "bad.json"
@@ -178,6 +223,9 @@ def malformed(tmp):
         b"\xff", b"[]", good + b"0", good[:-2], b" " * (kv.INPUT_LIMIT + 1),
         b'{"layers":2,' + good[1:], b'{"extra":0,' + good[1:],
         good.replace(b'"parent":null', b'"parent":false', 1),
+        good.replace(b'"gathers":', b'"unobserved":', 1),
+        good.replace(b'"key":[[1,0]]', b'"key":[[true,0]]', 1),
+        good.replace(b'"value":[[1,0]]', b'"value":[1,0]', 1),
         good.replace(b'"logits":[', b'"logits":[2147483648,', 1),
         good.replace(b'"steps":[', b'"steps":[' + b'0,' * 65, 1),
         *(good.replace(b'"layers":2', b'"layers":' + bad, 1)
@@ -196,5 +244,6 @@ if __name__ == "__main__":
         tampering(tmp)
         perturbations()
         semantic(tmp)
+        routes(tmp)
         malformed(tmp)
     print("KV malformed inputs, altered proofs and typed counterexamples failed closed.")

@@ -1,4 +1,4 @@
-/- Compiled only after regenerating all five records from the public JSON. -/
+/- Compiled only after regenerating all eight records from the public JSON. -/
 open Packing.KV
 set_option maxRecDepth 64000
 set_option maxHeartbeats 16000000
@@ -38,3 +38,34 @@ theorem futureFails :
     check future = false ∧
     measure future = measure Swap.KVReplay.sample ∧
     stream future 1 ≠ independent future.layers future.requests[1] := by decide +kernel
+
+
+/-- The three equal-prompt runs agree on every original field, including
+request identities, claimed parents, attention operands and logits. -/
+def eraseGathers (t : Trace) : Trace :=
+  { t with frames := t.frames.map fun f => { f with gathers := [] } }
+
+theorem equalMeasurements :
+    eraseGathers Skipped.KVReplay.sample = eraseGathers Equal.KVReplay.sample ∧
+    eraseGathers Wrong.KVReplay.sample = eraseGathers Equal.KVReplay.sample :=
+  by decide +kernel
+
+/-- A missing operation cannot supply row zero of the new batch. -/
+theorem skippedOrigin : ¬Origins Skipped.KVReplay.sample := by
+  intro h
+  let fs := Skipped.KVReplay.sample.frames
+  obtain ⟨parents, _, _, ops, _⟩ := h [] fs[0] fs[1] [] rfl 1 (by decide) 0 fs[1].rows[0] rfl
+  change some (Gather.mk [] []) = some ⟨[parents], [parents]⟩ at ops
+  simp at ops
+
+/-- The wrong layer really selected row zero. The request came from row one. -/
+theorem wrongOrigin : ¬Origins Wrong.KVReplay.sample := by
+  intro h
+  let fs := Wrong.KVReplay.sample.frames
+  obtain ⟨parents, k, _, ops, _, atRow, claimed, _⟩ :=
+    h [] fs[0] fs[1] [] rfl 1 (by decide) 0 fs[1].rows[0] rfl
+  change some (Gather.mk [[0, 1]] [[0, 1]]) = some ⟨[parents], [parents]⟩ at ops
+  change some 1 = some k at claimed
+  simp only [Option.some.injEq, Gather.mk.injEq, List.cons.injEq, and_true, and_self] at ops
+  rw [← ops, ← Option.some.inj claimed] at atRow
+  contradiction

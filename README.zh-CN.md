@@ -192,8 +192,11 @@ PYTHON=.venv/bin/python ./scripts/check.sh --framework
 | [漏换一层](examples/kv/stale.json) | 读到了另一行的历史缓存。预填充之后的 logit 全部改变。 |
 | [掩码缺口](examples/kv/hole.json) | 第 0 层应读取槽位 [0, 1, 2, 3]，实际只读了 [0, 2, 3]，22 个 logit 改变。 |
 | [默认位置](examples/kv/positions.json) | 有左填充的请求从旋转位置 1 开始。80 个 logit 全部相同，仍违反逻辑位置从 0 开始的约定。 |
+| [相同提示词](examples/kv/equal.json) | 两条请求的身份不同。两层的键和值都按 `[1, 0]` 交换。 |
+| [漏调重排](examples/kv/skipped.json) | 最后一层未执行选择。96 个缓存标量与 32 个 logit 都和相同提示词正例一致。 |
+| [选错父行](examples/kv/wrong.json) | 调用方仍要求按 `[1, 0]` 交换，最后一层实际选择 `[0, 1]`。所有测量值均相同。 |
 
-漏换一层和掩码缺口由采集脚本注入。位置案例使用模型默认值。在这组输入上，位置偏移可以保留全部得分。这些案例检验调用方与模型之间的约定。
+重排错误和掩码缺口由采集脚本注入。位置案例使用模型默认值。在这组输入上，位置偏移可以保留全部得分。这些案例检验调用方与模型之间的约定。
 
 ### 复验缓存证据
 
@@ -205,19 +208,30 @@ out=$(mktemp -d)
 python3 -S scripts/kv.py examples/kv/swap.json --write "$out/Swap.lean"
 python3 -S scripts/kv.py examples/kv/swap.json --verify "$out/Swap.lean"
 python3 -S scripts/kv.py examples/kv/compact.json
-# 以下两条命令都应返回 1，表示内核已复验拒绝结论。
-python3 -S scripts/kv.py examples/kv/stale.json --write "$out/Stale.lean"
-python3 -S scripts/kv.py examples/kv/stale.json --verify "$out/Stale.lean"
+python3 -S scripts/kv.py examples/kv/equal.json
+# 以下各次签发和核验均应返回 1，表示内核已复验拒绝结论。
+for name in stale skipped wrong; do
+    for mode in --write --verify; do
+        status=0
+        python3 -S scripts/kv.py "examples/kv/$name.json" "$mode" "$out/$name.lean" || status=$?
+        test "$status" -eq 1 || exit 1
+    done
+done
 ```
 
 [命令行工具](scripts/kv.py)输出 JSON。通过（退出码 0）与拒绝（退出码 1）都用 Lean 的 `--trust=0` 复验。退出码 2 包括格式错误、证书不匹配、工具和读写故障。请把证书写到新路径。核验时先逐字节比较提交的证书和重新生成的源码，仅编译新生成的源码。证书中的 SHA-256 注释绑定原始 JSON 字节。移动文件不影响核验，追加换行需要重新签发。内核检查有类型的记录，适配器和字节比对属于可信部分。
 
-[Lean 库](Packing/KV.lean)逐次核对上一轮的行号、保留的历史值、新写入的投影、逐层掩码、位置、token 和 logit。`snapshot` 归纳重建每次去掉左填充的缓存前缀。`decode_equivalence` 使用实际观测到的下标读取物理快照，证明每条请求的完整事件流等于独立全序列执行。`read_at` 在任意层和因果位置恢复键值，排除未来读。`reschedule` 适用于两份正例中共同保留的请求。五份证书都证明测量计数，三份失败记录还各自证明某条请求的事件流确实不同。若独立参考记录采用贪心续写，`greedy_decode` 还证明缓存路径每个续写 token 都由前一个得分向量选出，覆盖跨块边界。指定续写内容的记录即使 `greedy_reference=false` 也可以通过一般缓存检查。[离线对照](tests/kv_controls.lean.in)把一个键换成同一块的未来键，同时保持所有缓存值和 logit 不变。
+[Lean 库](Packing/KV.lean)从相邻两帧的请求顺序重建所需行号。`routed` 核对各层完整的操作记录，包括预填充时的空记录。`origins` 证明后续每一帧中，各层的键和值都选中了上一帧中确实存在、属于同一请求的父行。保留的历史前缀与该父行的完整缓存一致，包含填充槽。若历史值出现差异，仍优先报告 `cache_history`。若测量值相同但操作错误，则报告 `layer_gather`。
+
+`snapshot` 归纳重建每次去掉左填充的缓存前缀。`decode_equivalence` 使用实际观测到的下标读取物理快照，证明每条请求的完整事件流等于独立全序列执行。`read_at` 在任意层和因果位置恢复键值，排除未来读。`reschedule` 适用于交换与缩批两组记录共同保留的请求。若独立参考记录采用贪心续写，`greedy_decode` 还证明缓存路径每个续写 token 都由前一个得分向量选出，覆盖跨块边界。指定续写内容的记录即使 `greedy_reference=false` 也可以通过一般缓存检查。
+
+八份证书都证明测量计数。历史值、掩码和位置三组故障各自证明某条请求的事件流确实不同。对于相同提示词的两个故障，内核同时证明事件流相同（`sameEvents`）与重排错误（`notRouted`）。[离线对照](tests/kv_controls.lean.in)分别反证两者的 `Origins`，证明除重排记录外的所有字段都相同，还单独检验了换入同一块的未来键的情形。
 
 ### 记录格式与边界
 
 - 顶层字段为 `layers`、`headDim`、`vocab`、`requests` 和 `frames`。每条独立请求给出正的提示词长度 `prompt` 以及有序的 `steps`。每一步包含输入 `token`、`kv` 单元和完整的 `logits` 向量。一个单元按层列出 `{key, value}`，两个向量长度均为 `headDim`。K/V 通道和 logit 以 10⁻⁴ 为单位，记录为有符号 int32。
-- 每帧包含新增物理列数 `width` 和按物理行排列的 `rows`。每行记录从 0 开始的请求编号 `request`、上一帧中的行号 `parent`（预填充时为 null）、包含填充槽位的完整更新后缓存 `cache`，以及真实的 `queries`。首帧将每条提示词左填充到同一宽度。后续每帧的活跃请求都前进该帧的完整宽度，完成后必须退出批次。
+- 每帧包含新增物理列数 `width` 和按物理行排列的 `rows`。每行记录从 0 开始的请求编号 `request`、调用方指定的上一帧行号 `parent`（预填充时为 null）、包含填充槽位的完整更新后缓存 `cache`，以及真实的 `queries`。首帧将每条提示词左填充到同一宽度。后续每帧的活跃请求都前进该帧的完整宽度，完成后必须退出批次。
+- 每帧必须按层提供 `gathers`。`key` 和 `value` 分别列出对应张量在批次维度的每次 `index_select` 调用。两行交换一次记为 `[[1,0]]`，按原序选择一次记为 `[[0,1]]`，没有调用记为 `[]`。该模型要求预填充时不调用，之后每帧每个张量恰好调用一次，原序选择也要记录。缺少实测操作的旧文件需重新采集。
 - 每次查询记录 `token`、从 0 开始的旋转位置 `position`、物理槽位 `slot`、各层按顺序可见的完整物理下标 `reads` 和 `logits`。交换行后，短提示词的第 2 号位置能看到槽位 1–3。槽位 0 是填充，槽位 4 是同一块中的未来 token。
 - 适配器接受不超过 256 KiB 的 UTF-8 JSON，最多有 8,192 个有类型的值（含容器）。每个列表至多 64 项，非测量整数范围为 0–64。字段名必须精确，数值只接受整数字面量。未知字段、重复字段、浮点数和布尔值都会被拒绝。
 
@@ -230,6 +244,8 @@ diff -r examples/kv "$out/cpu"
 PYTHON=.venv/bin/python ./scripts/check.sh --framework
 ```
 
-脚本先无缓存地逐步贪心生成续写，再逐请求独立跑一次完整序列。随后将同样的 token 分块送入 Transformers `DynamicCache`。采集钩子检查旋转位置、各层缓存位置、RoPE 之后的键、值和 eager 注意力的加法掩码。脚本比较真实查询的掩码与注意力非零权重，并核实取整保留了 argmax。[扩展 CPU 测试](tests/framework_kv.py)另跑 16 种调度、213 次查询，还把四条相同提示词错取为同一行。尽管每个实测张量都相同，上一帧行号检查仍能拒绝这次错取。
+脚本先无缓存地逐步贪心生成续写，再逐请求独立跑一次完整序列。随后将同样的 token 分块送入 Transformers `DynamicCache`。在每次重排期间，`TorchDispatchMode` 按张量对象身份记录 `aten.index_select` 实际使用的下标。采集器核实返回的 K 和 V 对象确实装入原缓存层，拒绝不支持的张量替换和重排期间的原地操作。采集钩子检查旋转位置、缓存位置、RoPE 之后的键、值和 eager 注意力的加法掩码，并核对可见下标与取整前后的 argmax。
 
-证明假设采集真实、请求身份可信、独立参考记录可靠，比较共同整数网格上的值与因果可见性。采集使用一个 KV 头，所有查询头共享相同的可见下标。范围之外包括模型浮点运算、舍入、数据来源、GPU 内核、分页、滑动窗口、束搜索分支及运行中新增请求。拒绝证书只证明该记录未通过指定检查。当向量取值相同时，区分不同的缓存来源还需要行号元数据。
+[扩展 CPU 测试](tests/framework_kv.py)运行 16 种调度、213 次查询，包括对四条相同提示词的重排。测试还在保持调用方计划不变的条件下改动底层执行。只对值张量漏调、错选或重复选择，检查器都能拒绝。若丢弃选中的张量，采集器会报错。
+
+证明假设采集真实、请求身份可信、独立参考记录可靠，比较共同整数网格上的值与因果可见性。采集使用一个 KV 头，所有查询头共享相同的可见下标。操作观测覆盖固定版本的 CPU eager 重排路径。范围之外包括模型浮点运算、舍入、采集真实性、GPU 内核、分页、滑动窗口、束搜索分支及运行中新增请求。

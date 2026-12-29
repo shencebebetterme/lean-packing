@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 import transformers
 from transformers import DynamicCache, LlamaConfig, LlamaForCausalLM
 from transformers.models.llama import modeling_llama
@@ -17,6 +18,7 @@ GRID = 10_000
 LAYERS, HEAD_DIM, VOCAB = 2, 4, 8
 
 
+@torch.inference_mode()
 def make_model():
     if torch.__version__ != "2.8.0+cpu" or transformers.__version__ != "4.57.3":
         raise RuntimeError("requires torch 2.8.0+cpu and transformers 4.57.3")
@@ -128,6 +130,44 @@ def independent(model, prompt, continuation):
     return dict(prompt=len(prompt), steps=steps)
 
 
+class GatherProbe(TorchDispatchMode):
+    """Follow each concrete K or V tensor through the reorder scope.
+
+    Attribute an operation to its input object and require the resulting
+    object to be installed on that same layer. Values can be identical
+    across requests or even across all layers.
+    """
+
+    def __init__(self, cache):
+        super().__init__()
+        self.layers = tuple(cache.layers)
+        self.current = [dict(key=layer.keys, value=layer.values) for layer in self.layers]
+        self.calls = [dict(key=[], value=[]) for _ in self.layers]
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == torch.ops.aten.index_select.default:
+            tensor, dim, indices = args
+            owners = [(i, field) for i, pair in enumerate(self.current)
+                      for field, src in pair.items() if src is tensor]
+            if len(owners) != 1 or dim != 0 or indices.ndim != 1:
+                raise ValueError("unsupported DynamicCache selection")
+            layer, field = owners[0]
+            self.calls[layer][field].append(indices.tolist())
+            result = func(*args, **(kwargs or {}))
+            self.current[layer][field] = result
+            return result
+        if func._schema.is_mutable:
+            raise ValueError("in-place operations are unsupported during cache reorder")
+        return func(*args, **(kwargs or {}))
+
+    def finish(self, cache):
+        for layer, original, pair in zip(cache.layers, self.layers, self.current, strict=True):
+            if layer is not original or layer.keys is not pair["key"] or layer.values is not pair["value"]:
+                raise ValueError("unexpected cache tensor after reorder")
+        return self.calls
+
+
+@torch.inference_mode()
 def observe(model, prompts, plan, fault=None):
     first = plan[0][0]
     requests = [independent(model, prompt, sum(width for width, order in plan[1:] if i in order))
@@ -135,6 +175,7 @@ def observe(model, prompts, plan, fault=None):
     cache, frames, past, previous = DynamicCache(config=model.config), [], 0, []
     for turn, (width, order) in enumerate(plan):
         parents = [previous.index(i) for i in order] if turn else [None] * len(order)
+        probe = GatherProbe(cache)
         if turn:
             index = torch.tensor(parents)
             if fault == "alias" and turn == 1:
@@ -142,13 +183,17 @@ def observe(model, prompts, plan, fault=None):
                 # same words, despite an incorrect many-to-one gather.
                 index.zero_()
             parents = index.tolist()
-            if fault == "stale" and turn == 1:
-                # Inject an incomplete gather. The scheduler requests the
-                # swap but a loop bound omits the last cache layer.
-                for layer in cache.layers[:-1]:
-                    layer.reorder_cache(index)
-            else:
-                cache.reorder_cache(index)
+            with probe:
+                if fault in ("stale", "wrong") and turn == 1:
+                    # The caller either omits the last layer or passes
+                    # it an identity vector instead of the requested swap.
+                    for layer in cache.layers[:-1]:
+                        layer.reorder_cache(index)
+                    if fault == "wrong":
+                        cache.layers[-1].reorder_cache(torch.arange(len(parents)))
+                else:
+                    cache.reorder_cache(index)
+        gathers = probe.finish(cache)
         pads = [first - len(prompts[i]) for i in order]
         masks = torch.arange(past + width)[None, :] >= torch.tensor(pads)[:, None]
         offsets = (masks.long().cumsum(-1) - 1).clamp_min(0)[:, -width:]
@@ -169,7 +214,7 @@ def observe(model, prompts, plan, fault=None):
                                     slot=slots[j].item(), reads=reads, logits=logits[row][j]))
             rows.append(dict(request=request, parent=parents[row], queries=queries,
                              cache=[cell(layers, row, j) for j in range(past + width)]))
-        frames.append(dict(width=width, rows=rows))
+        frames.append(dict(width=width, rows=rows, gathers=gathers))
         past += width
         previous = order
     return dict(layers=LAYERS, headDim=HEAD_DIM, vocab=VOCAB, requests=requests, frames=frames)
@@ -183,12 +228,14 @@ def main():
     model = make_model()
     cases = ([[2, 5, 1], [6, 3]], [(3, [0, 1]), (2, [1, 0]), (1, [0])])
     other = ([[4], [2, 5, 1]], [(4, [1, 0]), (1, [0, 1]), (2, [1])])
+    equal = ([[1], [1]], [(1, [0, 1]), (1, [1, 0])])
     args.out.mkdir(parents=True, exist_ok=True)
     if any(args.out.iterdir()):
         parser.error("use an empty or absent output directory")
     for name, plan, fault in [("swap", cases, None), ("compact", other, None),
                               ("stale", cases, "stale"), ("hole", cases, "hole"),
-                              ("positions", cases, "positions")]:
+                              ("positions", cases, "positions"), ("equal", equal, None),
+                              ("skipped", equal, "stale"), ("wrong", equal, "wrong")]:
         result = observe(model, *plan, fault)
         with (args.out / f"{name}.json").open("x", encoding="utf-8") as f:
             print(json.dumps(result, separators=(",", ":")), file=f)

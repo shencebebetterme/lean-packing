@@ -52,9 +52,18 @@ structure Row where
 
 @[simp] theorem empty_cache : (default : Row).cache = [] := rfl
 
+/-- Actual batch-axis index_select invocations for one cache layer.
+Each inner list records the full ordered index vector for one operation.
+An empty outer list means that the operation was skipped. -/
+structure Gather where
+  key : List (List Nat)
+  value : List (List Nat)
+  deriving DecidableEq
+
 structure Frame where
   width : Nat
   rows : List Row
+  gathers : List Gather
   deriving DecidableEq
 
 structure Trace where
@@ -73,7 +82,7 @@ def index (rows : List Row) (i : Nat) := (rows.map Row.request).idxOf i
 
 def lookup (rows : List Row) (i : Nat) := rows[index rows i]?
 
-/-- Gather using the recorded physical index, if present. -/
+/-- The caller’s claimed parent. Actual tensor selections are measured separately. -/
 def history (prev : List Row) (r : Row) :=
   ((r.parent.bind (prev[·]?)).getD default).cache
 
@@ -121,9 +130,27 @@ def sourceShape (t : Trace) (s : Source) : Bool :=
   s.steps.all fun p =>
     decide (p.token < t.vocab ∧ p.logits.length = t.vocab) && cellShape t p.kv
 
+/-- Derive the unique permitted selection from the two request orders.
+No selection runs at prefill. A later frame requires one selection on
+each tensor, even when the permutation happens to be the identity. -/
+def expectedGather (t : Trace) (turn : Nat) (f : Frame) : Gather :=
+  let prev := (t.frames[turn - 1]?.map Frame.rows).getD []
+  let calls := if turn = 0 then [] else [f.rows.map fun r => index prev r.request]
+  ⟨calls, calls⟩
+
+def gathersOK (t : Trace) : Bool :=
+  t.frames.zipIdx.all fun (f, turn) =>
+    decide (f.gathers = List.replicate t.layers (expectedGather t turn f))
+
+/-- One complete physical operation log per layer. The out-of-range case
+rules out extra records as well as missing ones. -/
+def Routed (t : Trace) : Prop :=
+  ∀ turn f, t.frames[turn]? = some f → ∀ layer,
+    f.gathers[layer]? = if layer < t.layers then some (expectedGather t turn f) else none
+
 def check (t : Trace) : Bool :=
   decide (0 < t.layers ∧ 0 < t.headDim ∧ 0 < t.vocab ∧ t.requests ≠ []) &&
-  t.frames.all (frameShape t) &&
+  gathersOK t && t.frames.all (frameShape t) &&
   t.requests.zipIdx.all fun (s, i) =>
     sourceShape t s && scan t.layers (t.prefill - s.prompt) i s 0 [] t.frames
 
@@ -283,6 +310,80 @@ theorem row_accounted {j : Nat} (h : check t = true) (hf : f ∈ t.frames)
   exact ⟨bound, selected, by rw [lookup, selected, hr]⟩
 
 def columns (frames : List Frame) := (frames.map Frame.width).sum
+
+theorem routed (h : check t = true) : Routed t := by
+  simp only [check, Bool.and_eq_true, gathersOK, List.all_eq_true] at h
+  intro turn f hf layer
+  have ops := of_decide_eq_true (h.1.1.2 (f, turn) (List.mem_zipIdx_iff_getElem?.mpr hf))
+  rw [ops, List.getElem?_replicate]
+
+/-- Recover the local transition witnessed by a physical row at an
+arbitrary cut. In particular the preceding frame really is its source. -/
+private theorem scan_next {before after : List Frame} {p : Frame}
+    (h : scan layers pad i s past prev (before ++ p :: f :: after) = true)
+    (hr : lookup f.rows i = some r) :
+    transition layers pad i s (past + columns before + p.width) p.rows f r = true := by
+  induction before generalizing past prev with
+  | nil =>
+    simp only [List.nil_append, scan, Bool.and_eq_true] at h
+    have step := h.2.1
+    simp only [hr, Option.isSome_some, Option.isNone_some, Option.getD_some, Bool.true_and] at step
+    split at step
+    · simpa [columns] using step
+    · contradiction
+  | cons a rest ih =>
+    rw [List.cons_append, scan, Bool.and_eq_true] at h
+    simpa only [columns, List.map_cons, List.sum_cons, Nat.add_assoc] using ih h.2
+
+/-- K and V use one invocation each on the same physical parent vector.
+Every entry selects an existing row owned by that request, and that row
+supplies the entire retained cache. Equal measurements cannot identify a
+different request as the source. -/
+def Origins (t : Trace) : Prop :=
+  ∀ (before : List Frame) (p f : Frame) (after : List Frame), t.frames = before ++ p :: f :: after →
+    ∀ layer, layer < t.layers → ∀ (j : Nat) (r : Row), f.rows[j]? = some r →
+      ∃ (parents : List Nat) (k : Nat) (old : Row), f.gathers[layer]? = some ⟨[parents], [parents]⟩ ∧
+        parents.length = f.rows.length ∧ parents[j]? = some k ∧ r.parent = some k ∧
+        p.rows[k]? = some old ∧ old.request = r.request ∧
+        r.cache.take (columns before + p.width) = old.cache
+
+theorem origins (h : check t = true) : Origins t := by
+  intro before p f after part layer hl j r hr
+  have hp : p ∈ t.frames := by rw [part]; simp
+  have hf : f ∈ t.frames := by rw [part]; simp
+  obtain ⟨bound, _, row⟩ := row_accounted h hf hr
+  have lane := (checked_request h (List.getElem?_eq_getElem bound)).2
+  rw [part] at lane
+  have step := scan_next lane row
+  have pos : 0 < p.width := by
+    simp only [check, frameShape, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+    exact (h.1.2 p hp).1.1
+  simp only [transition, Bool.and_eq_true, decide_eq_true_eq, Nat.zero_add,
+    ite_eq_right (show columns before + p.width ≠ 0 by omega)] at step
+  obtain ⟨⟨⟨⟨⟨⟨_, parent⟩, size⟩, _⟩, kept⟩, _⟩, _⟩ := step
+  have prev : t.frames[before.length]? = some p := by
+    rw [part, List.getElem?_append_right (by omega), Nat.sub_self]; rfl
+  have here : t.frames[before.length + 1]? = some f := by
+    rw [part, List.getElem?_append_right (by omega), Nat.add_sub_cancel_left]; rfl
+  have ops := routed h _ _ here layer
+  simp only [ite_eq_left hl, expectedGather, Nat.add_sub_cancel, prev, Option.map_some, Option.getD_some,
+    ite_eq_right (Nat.succ_ne_zero _)] at ops
+  rw [history, parent, Option.bind_some] at kept
+  cases old : p.rows[index p.rows r.request]? with
+  | none =>
+    rw [old] at kept
+    have len := congrArg List.length kept
+    simp only [List.length_take, Option.getD_none, empty_cache, List.length_nil] at len
+    omega
+  | some a =>
+    rw [old] at kept
+    refine ⟨_, _, a, ops, List.length_map _, ?_, parent, old, ?_, kept⟩
+    · rw [List.getElem?_map, hr]; rfl
+    · obtain ⟨hk, eq⟩ := List.getElem?_eq_some_iff.mp old
+      have located := List.getElem_idxOf (x := r.request) (xs := p.rows.map Row.request)
+        (by simpa [index] using hk)
+      rw [List.getElem_map] at located
+      exact eq ▸ located
 
 private theorem scan_frame {before after : List Frame}
     (h : scan layers pad i s past prev (before ++ f :: after) = true)

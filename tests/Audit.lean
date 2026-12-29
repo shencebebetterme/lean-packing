@@ -42,6 +42,8 @@ run_cmd do
 
 #print axioms Packing.KV.cache_prefix
 #print axioms Packing.KV.row_accounted
+#print axioms Packing.KV.routed
+#print axioms Packing.KV.origins
 #print axioms Packing.KV.snapshot
 #print axioms Packing.KV.decode_equivalence
 #print axioms Packing.KV.read_at

@@ -79,7 +79,7 @@ lake env leanchecker Packing.KV
 "$python" tests/kv_replay.py
 if [[ ${1:-} == --framework || ${1:-} == --sft ]]; then
     "$python" scripts/capture_kv.py --out "$tmp/kv"
-    for name in swap compact stale hole positions; do
+    for name in swap compact stale hole positions equal skipped wrong; do
         cmp "$tmp/kv/$name.json" "examples/kv/$name.json"
     done
     "$python" tests/framework_kv.py
