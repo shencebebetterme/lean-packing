@@ -1,10 +1,35 @@
 # Lean Sequence Packing · 训练序列打包
 
-[English](README.md) · [Lean 项目目录](https://github.com/shencebebetterme/lean-portfolio/blob/main/README.zh-CN.md)
+[English](README.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory/blob/main/README.zh-CN.md)
 
-把多个样本拼成一条长序列后，每个位置能看到的 token 和该预测的目标，还与逐样本训练一致吗？这个 Lean 4 项目为一种无填充的因果语言模型训练配置证明了这项性质，并提供了检查真实训练数据记录的命令行工具。
+检查因果语言模型的打包批次与逐样本训练是否一致。Lean 4 核对注意力边界、预测目标和监督掩码，并根据累积窗口内的有效词元复查 DDP 损失和梯度归一化。
 
-即使位置编号已经重置，全局下三角注意力仍会读到前一个样本。即使注意力已隔离，损失也可能跨越样本边界。检查器分别核验这两处。
+[复验命令与证明](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-seq-packing)
+
+## 从主定理开始读
+
+[`packing_equivalence`](Packing/Equivalence.lean) 比较两个完整、有序的事件列表。每个事件包含样本内位置、按键顺序排列的可见 token、目标或忽略值。两侧都保留被忽略的事件。
+
+```lean
+theorem packing_equivalence (h : check rows t = true) :
+    packedEvents t = (rows.map independentEvents).flatten
+```
+
+| 文件 | 证明内容 |
+|:---|:---|
+| [Layout](Packing/Layout.lean) | `cu_step` 给出每段的起止坐标，`partition` 证明每个 token 恰好属于一个区间，`flatten_token` 恢复源 token。 |
+| [Attention](Packing/Attention.lean) | `owner_at` 和 `position_at` 恢复源样本与局部位置，`visible_iff_attends` 证明连续可见区间与累计长度定义的掩码一致，`attends_iff_local` 保留且仅保留样本内因果边。 |
+| [Loss](Packing/Loss.lean) | `shift_packed` 证明全局移位与逐样本构造目标相同，`boundary_iff` 刻画哪些预测被忽略，`no_cross_sample_target` 给出每个有效目标来自同一条样本的证据。 |
+| [Check](Packing/Check.lean) | `check_iff` 连接可执行检查器、输入约束和规范记录。`checked_cuts`、`checked_maximum`、`checked_local`、`checked_labels` 与 `checked_loss_edge` 把结论落实到实际通过检查的记录。 |
+| [Equivalence](Packing/Equivalence.lean) | `sample_noninterference` 允许改变其他样本或移动保留样本，后者的事件不变。`fold_equivalence` 适用于按固定顺序处理事件的任意确定性左折叠。 |
+| [反例](tests/Counterexamples.lean) | 内核检查的反例覆盖上面的错误、错误合并分段、空样本和全部为单 token 的批次。 |
+
+对于小记录，可以让 Lean 直接回放**观测到的值**。导出的文件用 `by decide` 核验具体观测，再应用通用等价定理。
+
+```sh
+lake exe packing --emit-lean examples/transformers.json > /tmp/PackingReplay.lean
+lake env lean /tmp/PackingReplay.lean
+```
 
 ## 用 TRL 和 Llama 检查选择性监督
 
@@ -21,6 +46,10 @@ lake exe packing --sft examples/sft/all-ones.json
 [全 1 掩码反例](examples/sft/all-ones.json)只多传入一个二维注意力掩码。固定版本的 CPU Llama 中，位置和标签仍然正确，21 个参数张量的梯度却全部发生了变化。[位置推导证明](Packing/SFT/Positions.lean)解释了模型在不传该掩码时如何恢复样本编号。
 
 [联合证明](Packing/SFT/Distributed.lean)追踪每一个有效预测从打包、分配给 rank 到全局归一化的过程。对事件的任意精确有理数评分，它证明最终结果等于按原始样本独立计算的有效 token 均值。详见 [SFT 指南](docs/SFT.zh-CN.md)，包含 JSON 接口、8 个实际执行的反例、内核回放、双进程 CPU 实验和可选的 `./scripts/check.sh --sft` 测试。
+
+## 两类跨样本错误
+
+即使位置编号已经重置，全局下三角注意力仍会读到前一个样本。即使注意力已隔离，损失也可能跨越样本边界。检查器分别核验这两处。
 
 ## 梯度累积与 DDP 全局归一化
 
@@ -107,30 +136,6 @@ lake exe packing examples/unshifted-loss.json
 - [遗漏边界掩码](examples/unmasked-boundary.json)中的原始标签和移位结果彼此一致，但下标 2 的预测目标变成了下一条样本的 token 21。
 - [未移位损失](examples/unshifted-loss.json)把原始标签直接交给损失函数。正确的第一个目标应是 12。
 
-## 从主定理开始读
-
-[`packing_equivalence`](Packing/Equivalence.lean) 比较两个完整、有序的事件列表。每个事件包含样本内位置、按键顺序排列的可见 token、目标或忽略值。两侧都保留被忽略的事件。
-
-```lean
-theorem packing_equivalence (h : check rows t = true) :
-    packedEvents t = (rows.map independentEvents).flatten
-```
-
-| 文件 | 证明内容 |
-|:---|:---|
-| [Layout](Packing/Layout.lean) | `cu_step` 给出每段的起止坐标，`partition` 证明每个 token 恰好属于一个区间，`flatten_token` 恢复源 token。 |
-| [Attention](Packing/Attention.lean) | `owner_at` 和 `position_at` 恢复源样本与局部位置，`visible_iff_attends` 证明连续可见区间与累计长度定义的掩码一致，`attends_iff_local` 保留且仅保留样本内因果边。 |
-| [Loss](Packing/Loss.lean) | `shift_packed` 证明全局移位与逐样本构造目标相同，`boundary_iff` 刻画哪些预测被忽略，`no_cross_sample_target` 给出每个有效目标来自同一条样本的证据。 |
-| [Check](Packing/Check.lean) | `check_iff` 连接可执行检查器、输入约束和规范记录。`checked_cuts`、`checked_maximum`、`checked_local`、`checked_labels` 与 `checked_loss_edge` 把结论落实到实际通过检查的记录。 |
-| [Equivalence](Packing/Equivalence.lean) | `sample_noninterference` 允许改变其他样本或移动保留样本，后者的事件不变。`fold_equivalence` 适用于按固定顺序处理事件的任意确定性左折叠。 |
-| [反例](tests/Counterexamples.lean) | 内核检查的反例覆盖上面的错误、错误合并分段、空样本和全部为单 token 的批次。 |
-
-对于小记录，可以让 Lean 直接回放**观测到的值**。导出的文件用 `by decide` 核验具体观测，再应用通用等价定理。
-
-```sh
-lake exe packing --emit-lean examples/transformers.json > /tmp/PackingReplay.lean
-lake env lean /tmp/PackingReplay.lean
-```
 
 ## 完整监督的记录格式和适用范围
 

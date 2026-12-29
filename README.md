@@ -1,10 +1,35 @@
 # Lean Sequence Packing
 
-[中文](README.zh-CN.md) · [Lean Portfolio](https://github.com/shencebebetterme/lean-portfolio)
+[中文](README.zh-CN.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory)
 
-Does a packed causal LM batch expose exactly the same token prefixes and prediction targets as training each sample separately? This Lean 4 project proves that property for a padding-free profile and checks concrete captures from a training pipeline.
+Check packed causal language-model batches against separate training samples. Lean 4 verifies attention boundaries, prediction targets and supervision masks. The DDP checks trace loss and gradient normalization back to valid tokens across accumulation windows.
 
-A position reset alone can still leave a global attention triangle. A correct attention mask can still leave a loss term across a sample boundary. The checker examines both.
+[Replay a proof](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-seq-packing)
+
+## Read the proof
+
+[`packing_equivalence`](Packing/Equivalence.lean) compares two complete, ordered lists of events. An event consists of the local position, visible tokens in key order and the target or ignore value. This includes all ignored events.
+
+```lean
+theorem packing_equivalence (h : check rows t = true) :
+    packedEvents t = (rows.map independentEvents).flatten
+```
+
+| Source | What follows from the model |
+|:---|:---|
+| [Layout](Packing/Layout.lean) | `cu_step` computes the bounds of every sample. `partition` proves unique coverage. `flatten_token` recovers the original token. |
+| [Attention](Packing/Attention.lean) | `owner_at` and `position_at` recover the source coordinates. `visible_iff_attends` equates contiguous mask support with the cut-based mask. `attends_iff_local` preserves every same-sample causal edge and excludes every other edge. |
+| [Loss](Packing/Loss.lean) | `shift_packed` equates one global shift with independent targets. `boundary_iff` identifies exactly the ignored logits. `no_cross_sample_target` identifies the source of each active target. |
+| [Check](Packing/Check.lean) | `check_iff` connects executable acceptance to an admissible input and the full canonical trace. `checked_cuts`, `checked_maximum`, `checked_local`, `checked_labels` and `checked_loss_edge` specialize the guarantees to accepted records. |
+| [Equivalence](Packing/Equivalence.lean) | `sample_noninterference` allows changing surrounding samples or moving a retained row. `fold_equivalence` covers any deterministic left fold over the events, preserving reduction order. |
+| [Counterexamples](tests/Counterexamples.lean) | Small kernel-checked witnesses show the failures above, a merged partition, empty rows and singleton-only batches. |
+
+For a small record, ask Lean to replay the **observed** values. The emitted file uses `by decide` to check the concrete observation and applies the universal equivalence theorem.
+
+```sh
+lake exe packing --emit-lean examples/transformers.json > /tmp/PackingReplay.lean
+lake env lean /tmp/PackingReplay.lean
+```
 
 ## Selective supervision with TRL and Llama
 
@@ -21,6 +46,10 @@ lake exe packing --sft examples/sft/all-ones.json
 The [all-ones control](examples/sft/all-ones.json) adds a 2D attention mask. In the pinned CPU Llama run, the positions and labels stay correct, but all 21 parameter tensors receive different gradients. The [position proof](Packing/SFT/Positions.lean) explains how the model recovers sample indices when the mask is absent.
 
 The [joined proof](Packing/SFT/Distributed.lean) follows each active prediction through packing, rank assignment and global normalization. It proves equality with the mean over active tokens in the original samples for any exact rational score of an event. The [SFT guide](docs/SFT.md) covers the JSON interface, eight controlled failures from model runs, kernel replay, the two-rank CPU experiment and the optional `./scripts/check.sh --sft` suite.
+
+## Two boundary errors
+
+A position reset alone can still leave a global attention triangle. A correct attention mask can still leave a loss term across a sample boundary. The checker examines both.
 
 ## Gradient accumulation across DDP ranks
 
@@ -107,30 +136,6 @@ lake exe packing examples/unshifted-loss.json
 - [Unmasked boundary](examples/unmasked-boundary.json) trains logit 2 on token 21 from the next sample. The labels and the shifted targets agree internally.
 - [Unshifted loss](examples/unshifted-loss.json) feeds raw labels to loss. The first target should be 12.
 
-## Read the proof
-
-[`packing_equivalence`](Packing/Equivalence.lean) compares two complete, ordered lists of events. An event consists of the local position, visible tokens in key order and the target or ignore value. This includes all ignored events.
-
-```lean
-theorem packing_equivalence (h : check rows t = true) :
-    packedEvents t = (rows.map independentEvents).flatten
-```
-
-| Source | What follows from the model |
-|:---|:---|
-| [Layout](Packing/Layout.lean) | `cu_step` computes the bounds of every sample. `partition` proves unique coverage. `flatten_token` recovers the original token. |
-| [Attention](Packing/Attention.lean) | `owner_at` and `position_at` recover the source coordinates. `visible_iff_attends` equates contiguous mask support with the cut-based mask. `attends_iff_local` preserves every same-sample causal edge and excludes every other edge. |
-| [Loss](Packing/Loss.lean) | `shift_packed` equates one global shift with independent targets. `boundary_iff` identifies exactly the ignored logits. `no_cross_sample_target` identifies the source of each active target. |
-| [Check](Packing/Check.lean) | `check_iff` connects executable acceptance to an admissible input and the full canonical trace. `checked_cuts`, `checked_maximum`, `checked_local`, `checked_labels` and `checked_loss_edge` specialize the guarantees to accepted records. |
-| [Equivalence](Packing/Equivalence.lean) | `sample_noninterference` allows changing surrounding samples or moving a retained row. `fold_equivalence` covers any deterministic left fold over the events, preserving reduction order. |
-| [Counterexamples](tests/Counterexamples.lean) | Small kernel-checked witnesses show the failures above, a merged partition, empty rows and singleton-only batches. |
-
-For a small record, ask Lean to replay the **observed** values. The emitted file uses `by decide` to check the concrete observation and applies the universal equivalence theorem.
-
-```sh
-lake exe packing --emit-lean examples/transformers.json > /tmp/PackingReplay.lean
-lake env lean /tmp/PackingReplay.lean
-```
 
 ## Full-supervision format and scope
 
