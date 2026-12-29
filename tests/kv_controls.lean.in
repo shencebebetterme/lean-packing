@@ -1,0 +1,40 @@
+/- Compiled only after regenerating all five records from the public JSON. -/
+open Packing.KV
+set_option maxRecDepth 64000
+set_option maxHeartbeats 16000000
+
+/-- Same complete six-token request with different peer, padding,
+request index, chunk boundaries, and gather indices. -/
+theorem retained : stream Swap.KVReplay.sample 0 = stream Compact.KVReplay.sample 1 :=
+  reschedule (s := Swap.KVReplay.sample.requests[0])
+    Swap.KVReplay.checked Compact.KVReplay.checked rfl rfl rfl
+
+/-- Resolve the reported scalar through the actual physical mask. -/
+def oldest (t : Trace) :=
+  (Packing.KV.read (stream t 1) 2 1 0).bind (fun kv => kv.key.head?)
+
+theorem staleKey :
+    oldest Swap.KVReplay.sample = some (-863) ∧ oldest Stale.KVReplay.sample = some (-288) :=
+  by decide +kernel
+
+theorem hole :
+    (Packing.KV.read (stream Swap.KVReplay.sample 0) 3 0 3).isSome = true ∧
+    Packing.KV.read (stream Hole.KVReplay.sample 0) 3 0 3 = none := by decide +kernel
+
+theorem sameScores :
+    (stream Positions.KVReplay.sample 1).map Event.logits =
+    (stream Swap.KVReplay.sample 1).map Event.logits ∧
+    stream Positions.KVReplay.sample 1 ≠ stream Swap.KVReplay.sample 1 := by decide +kernel
+
+/-- Replace the current token's key by a *future* key from the same
+chunk at just one layer, without changing any cache words or logits. -/
+def future := { Swap.KVReplay.sample with
+  frames := Swap.KVReplay.sample.frames.modify 1 fun f =>
+    { f with rows := f.rows.modify 0 fun r =>
+      { r with queries := r.queries.modify 0 fun q =>
+        { q with reads := q.reads.modify 1 (fun _ => [1, 2, 4]) } } } }
+
+theorem futureFails :
+    check future = false ∧
+    measure future = measure Swap.KVReplay.sample ∧
+    stream future 1 ≠ independent future.layers future.requests[1] := by decide +kernel

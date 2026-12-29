@@ -74,3 +74,13 @@ if [[ ${1:-} == --sft ]]; then
     "$python" tests/framework_sft.py
     "$python" tests/ddp_sft.py
 fi
+
+lake env leanchecker Packing.KV
+"$python" tests/kv_replay.py
+if [[ ${1:-} == --framework || ${1:-} == --sft ]]; then
+    "$python" scripts/capture_kv.py --out "$tmp/kv"
+    for name in swap compact stale hole positions; do
+        cmp "$tmp/kv/$name.json" "examples/kv/$name.json"
+    done
+    "$python" tests/framework_kv.py
+fi

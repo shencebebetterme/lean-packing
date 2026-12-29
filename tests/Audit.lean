@@ -39,3 +39,12 @@ run_cmd do
               throwError "unexpected dependency {ax} in {c.name}"
   if count == 0 then throwError "no theorems inspected"
   logInfo m!"Audited {count} theorem declarations, including generated proofs"
+
+#print axioms Packing.KV.cache_prefix
+#print axioms Packing.KV.row_accounted
+#print axioms Packing.KV.snapshot
+#print axioms Packing.KV.decode_equivalence
+#print axioms Packing.KV.read_at
+#print axioms Packing.KV.logits_eq
+#print axioms Packing.KV.reschedule
+#print axioms Packing.KV.greedy_decode

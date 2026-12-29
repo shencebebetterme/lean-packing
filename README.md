@@ -4,7 +4,7 @@
 
 Check packed causal language-model batches against separate training samples. Lean 4 verifies attention boundaries, prediction targets and supervision masks. The DDP checks trace loss and gradient normalization back to valid tokens across accumulation windows.
 
-[Replay a proof](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-seq-packing)
+[Replay a proof](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-seq-packing) · [Cached decoding](#cached-decoding-across-a-changing-batch)
 
 ## Read the proof
 
@@ -180,3 +180,56 @@ PYTHON=.venv/bin/python ./scripts/check.sh --framework
 [The capture script](scripts/capture.py) runs the pinned [collator implementation](https://github.com/huggingface/transformers/blob/v4.57.3/src/transformers/data/data_collator.py#L1878-L1962). It builds a same-owner triangular mask, probes [PyTorch CPU SDPA](https://docs.pytorch.org/docs/2.8/generated/torch.nn.functional.scaled_dot_product_attention.html) with zero scores and identity values, and checks every recovered attention interval. It observes the tensor passed from [`ForCausalLMLoss`](https://github.com/huggingface/transformers/blob/v4.57.3/src/transformers/loss/loss_utils.py#L42-L64) into [cross entropy](https://docs.pytorch.org/docs/2.8/generated/torch.nn.functional.cross_entropy.html).
 
 The optional suite compares the capture byte for byte, checks another 127 ordered partitions through seven tokens, and compares packed and per-row outputs and gradients within explicit tolerances. For all-ignored targets it checks the observed NaN mean and skips the loss gradient comparison. The CPU probe is deliberately small, up to 128 tokens with IDs from 0 to 4095.
+
+## Cached decoding across a changing batch
+
+A two-layer CPU Llama accepted two prompts of different lengths. During the next call the requests swapped rows and appended two tokens each. The final call kept only the longer request. In the [faulty run](examples/kv/stale.json) the caller skipped the last layer during the swap. **40 of 80 logits changed, yet all ten greedy choices stayed the same.** At request 1, logical position 2, the oldest key's first channel in layer 1 reads −288 where the independent run gives −863, in units of 10⁻⁴.
+
+| CPU observation | Result on the recorded grid |
+| --- | --- |
+| [Row swap](examples/kv/swap.json) | All ten queries agree with independent, uncached execution. The trace includes 352 observed K/V scalars across three snapshots. |
+| [Different schedule](examples/kv/compact.json) | Eight queries agree. A retained six-token request changes its peer, padding, request ID and chunk boundaries. |
+| [Missing layer swap](examples/kv/stale.json) | The previous cache came from the wrong row. All logits after prefill change. |
+| [Hole in the mask](examples/kv/hole.json) | Layer 0 reads slots [0, 2, 3] instead of [0, 1, 2, 3]. This changes 22 logits. |
+| [Default positions](examples/kv/positions.json) | The left-padded request starts at rotary position 1. It violates the zero-based logical position contract even though all 80 logits agree. |
+
+The capture harness injects the missing swap and mask hole. The position case uses the model's default positions. A position offset can preserve the scores in this experiment. These cases illustrate the caller's contract with the model.
+
+### Replay the cache evidence
+
+With the pinned Lean toolchain and Python 3.10+, these commands run offline.
+
+```sh
+lake build
+out=$(mktemp -d)
+python3 -S scripts/kv.py examples/kv/swap.json --write "$out/Swap.lean"
+python3 -S scripts/kv.py examples/kv/swap.json --verify "$out/Swap.lean"
+python3 -S scripts/kv.py examples/kv/compact.json
+# Both commands below return 1 for a kernel-checked refusal.
+python3 -S scripts/kv.py examples/kv/stale.json --write "$out/Stale.lean"
+python3 -S scripts/kv.py examples/kv/stale.json --verify "$out/Stale.lean"
+```
+
+[The CLI](scripts/kv.py) prints JSON and runs Lean with `--trust=0` for both acceptance (0) and refusal (1). Exit 2 covers malformed inputs, stale certificates, tool or I/O errors. Write to a new path. Verification compares the supplied bytes with a regenerated certificate before compiling only the fresh source. A SHA-256 comment binds the original JSON bytes, so moving the file is fine and appending a newline requires reissuance. The kernel checks the typed data. The adapter and byte comparison are trusted.
+
+[The Lean library](Packing/KV.lean) checks the parent index, unchanged history, fresh writes, per-layer mask, positions, tokens and logits at every call. `snapshot` reconstructs each unpadded cache prefix by induction. `decode_equivalence` follows the observed indices into those physical snapshots and proves that each request's entire event stream equals the independent full pass. `read_at` recovers the key and value for any layer and causal index, with no future reads. `reschedule` applies to the retained request in the two positive runs. All five certificates prove the measurement counters, and the three faulty observations also prove an event-stream discrepancy. When the reference follows greedy decoding, `greedy_decode` proves each cached continuation token is selected by the previous score vector, including across chunk boundaries. Teacher-forced continuations can pass the general cache check with `greedy_reference=false`. The [offline controls](tests/kv_controls.lean.in) replace one key with a future key from the same chunk while preserving cache contents and logits.
+
+### Record format and limits
+
+- Supply `layers`, `headDim`, `vocab`, `requests` and `frames`. One independent request has a positive `prompt` length and ordered `steps`. Every step contains an input `token`, a `kv` cell and its full `logits` vector. A cell is a layer-ordered list of `{key, value}` vectors of length `headDim`. K/V channels and logits are signed int32 counts of 10⁻⁴.
+- A frame records the number of new physical columns (`width`) and physical `rows`. Each row gives a zero-based `request` index, the preceding frame's row index as `parent` (null at prefill), a complete post-update `cache` in slot order including padding, and real `queries`. The first frame left-pads each prompt to its width. Every live request advances by the entire width of each later frame until it finishes. A finished request must disappear.
+- A query contains `token`, zero-based rotary `position`, physical `slot`, `reads` listing all visible physical slots in order per layer, and `logits`. For the short prompt at position 2 in the swap, slot 0 is padding, slots 1–3 are visible and slot 4 is a future token from the same chunk.
+- The bounded adapter accepts UTF-8 JSON up to 256 KiB and 8,192 typed values including containers. Lists have at most 64 entries and non-measurement integers lie in 0–64. Use exact field names and integer literals. Unknown fields, duplicates, floats and booleans fail closed.
+
+[Recapture](scripts/capture_kv.py) with the CPU environment above, using torch 2.8.0+cpu and transformers 4.57.3.
+
+```sh
+out=$(mktemp -d)
+.venv/bin/python scripts/capture_kv.py --out "$out/cpu"
+diff -r examples/kv "$out/cpu"
+PYTHON=.venv/bin/python ./scripts/check.sh --framework
+```
+
+The capture generates continuations greedily without a cache and runs a separate full pass per request. It then feeds the same token chunks through Transformers `DynamicCache`. Hooks inspect rotary positions, per-layer cache positions, post-RoPE keys, values and additive masks at eager attention. The capture checks mask support against nonzero attention weights on live queries and checks that rounding preserves argmax. The [extended CPU test](tests/framework_kv.py) covers another 16 schedules with 213 queries and a wrong gather across four identical prompts. That gather fails on parent identity alone, with every measured tensor unchanged.
+
+The proof assumes faithful capture, trusted request identities and independent references. It concerns a shared grid and causal support, with one KV head and identical support across query heads. It leaves floating-point model arithmetic, rounding, provenance, GPU kernels, paging, sliding windows, beam branching and mid-run admission outside its scope. A refusal certifies the specific failed check. Equal measured vectors can make different histories observationally indistinguishable without the gather metadata.
