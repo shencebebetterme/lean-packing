@@ -1,0 +1,110 @@
+# lean-packing
+
+[中文](README.zh-CN.md) · [Project directory](https://github.com/shencebebetterme/lean-portfolio)
+
+Does a packed causal LM batch expose exactly the same token prefixes and prediction targets as training each sample separately? This Lean 4 project proves that property for a padding-free profile and checks concrete captures from a training pipeline.
+
+A position reset alone can still leave a global attention triangle. A correct attention mask can still leave a loss term across a sample boundary. The checker examines both.
+
+## Try a capture
+
+Use Lean 4.35.0 via the pinned [toolchain](lean-toolchain). The default suite also needs Bash and Python 3.10+ with only the standard library.
+
+```sh
+lake exe packing examples/transformers.json
+./scripts/check.sh
+```
+
+The [captured batch](examples/transformers.json) contains three samples, six tokens and three supervised predictions. The cumulative lengths are `[0,3,4,6]`. Each pair of adjacent values describes a half-open interval.
+
+| Query index | Sample | Input ID | Local position | Allowed key indices | Label before shift | Target at this logit |
+|---:|---:|---:|---:|:---|---:|---:|
+| 0 | 0 | 11 | 0 | 0 | −100 | 12 |
+| 1 | 0 | 12 | 1 | 0, 1 | 12 | 13 |
+| 2 | 0 | 13 | 2 | 0, 1, 2 | 13 | −100 |
+| 3 | 1 | 21 | 0 | 3 | −100 | −100 |
+| 4 | 2 | 31 | 0 | 4 | −100 | 32 |
+| 5 | 2 | 32 | 1 | 4, 5 | 32 | −100 |
+
+The first label of each sample is `-100`. After shifting, that mask lands on the **last logit of the preceding sample**. Right padding by one ignore value covers the final logit of the batch. The singleton at index 3 contributes no prediction. If all samples are singletons, the structure is valid and the report sets `empty_loss` to `true`. Skip the token mean in that case to avoid a zero denominator.
+
+Try these negative examples individually. Each exits with status 1.
+
+```sh
+lake exe packing examples/leaky-attention.json
+lake exe packing examples/unmasked-boundary.json
+lake exe packing examples/unshifted-loss.json
+```
+
+- [Leaky attention](examples/leaky-attention.json) allows query 3 to read keys 0–2 from an earlier sample, even though the position IDs are correct.
+- [Unmasked boundary](examples/unmasked-boundary.json) trains logit 2 on token 21 from the next sample. The labels and the shifted targets agree internally.
+- [Unshifted loss](examples/unshifted-loss.json) feeds raw labels to loss. The first target should be 12.
+
+## Read the proof
+
+[`packing_equivalence`](Packing/Equivalence.lean) compares two complete, ordered lists of events. An event consists of the local position, visible tokens in key order and the target or ignore value. This includes all ignored events.
+
+```lean
+theorem packing_equivalence (h : check rows t = true) :
+    packedEvents t = (rows.map independentEvents).flatten
+```
+
+| Source | What follows from the model |
+|:---|:---|
+| [Layout](Packing/Layout.lean) | `cu_step` computes the bounds of every sample. `partition` proves unique coverage. `flatten_token` recovers the original token. |
+| [Attention](Packing/Attention.lean) | `owner_at` and `position_at` recover the source coordinates. `visible_iff_attends` equates contiguous mask support with the cut-based mask. `attends_iff_local` preserves every same-sample causal edge and excludes every other edge. |
+| [Loss](Packing/Loss.lean) | `shift_packed` equates one global shift with independent targets. `boundary_iff` identifies exactly the ignored logits. `no_cross_sample_target` identifies the source of each active target. |
+| [Check](Packing/Check.lean) | `check_iff` connects executable acceptance to an admissible input and the full canonical trace. `checked_cuts`, `checked_maximum`, `checked_local`, `checked_labels` and `checked_loss_edge` specialize the guarantees to accepted records. |
+| [Equivalence](Packing/Equivalence.lean) | `sample_noninterference` allows changing surrounding samples or moving a retained row. `fold_equivalence` covers any deterministic left fold over the events, preserving reduction order. |
+| [Counterexamples](tests/Counterexamples.lean) | Small kernel-checked witnesses show the failures above, a merged partition, empty rows and singleton-only batches. |
+
+For a small record, ask Lean to replay the **observed** values. The emitted file uses `by decide` to check the concrete observation and applies the universal equivalence theorem.
+
+```sh
+lake exe packing --emit-lean examples/transformers.json > /tmp/PackingReplay.lean
+lake env lean /tmp/PackingReplay.lean
+```
+
+## Capture format and scope
+
+The source rows are part of the evidence. A trace with matching flat token IDs and a different partition must fail. Keep the source rows independent of the packed result.
+
+| JSON field | Contract |
+|:---|:---|
+| `samples` | A nonempty list of nonempty token-ID lists. Total length `T ≤ 2³¹−1`. Nonnegative token IDs fit signed int64. Every supplied token is real, including zero. |
+| `batch.input_ids`, `batch.labels`, `batch.position_ids` | Integer arrays of shape `[1,T]`, int64 in the reference capture. Full next-token supervision, zero-based positions, `-100` separator. |
+| `batch.seq_idx` | Zero-based owner of every token, shape `[1,T]`, int32. |
+| `batch.cu_seq_lens_q`, `batch.cu_seq_lens_k` | Equal int32 vectors of length `B+1` for `B` samples. Start at zero, increase strictly and end at `T`. |
+| `batch.max_length_q`, `batch.max_length_k` | The exact longest sample length. |
+| `trace.causal`, `trace.first_key` | `true` and a length-`T` vector. Query `q` sees precisely the closed interval `[first_key[q], q]`. |
+| `trace.shifted_labels` | A length-`T` vector of targets observed at loss, aligned with logits. |
+
+The `batch` object uses [Transformers’ flattening collator](https://huggingface.co/docs/transformers/en/main_classes/data_collator#transformers.DataCollatorWithFlattening) with optional metadata enabled. `samples` and `trace` are local capture fields. The cumulative lengths correspond to the `cu_seqlens_q/k` convention of [FlashAttention’s variable-length interface](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/flash_attn/flash_attn_interface.py#L1321-L1372) for equal Q/K lengths, causal self-attention and unlimited context.
+
+The proof starts from typed values. The JSON adapter, capture provenance, tensor dtypes and actual kernels are outside the proof. The mask representation requires contiguous causal support. Validate that property before recording the first key. A minimum index cannot encode holes. Excluded cases include padding, custom prompt masks, supplied pre-shifted labels, sliding windows and unequal Q/K lengths. The proof does not cover GPU execution, numerical rounding, stochastic layers, model weights or optimizer updates.
+
+## CLI and local validation
+
+```sh
+lake exe packing --plan examples/samples.json
+.lake/build/bin/packing --plan examples/samples.json | .lake/build/bin/packing
+```
+
+`--plan` produces a reference record from a file with only `samples`. For checking, pass one JSON file or send one compact JSON record per line on stdin. The CLI rejects extra or duplicate fields and requires plain integer literals of at most 20 digits. Records are limited to 16 MiB and proof emission to 64 tokens. Status 0 denotes success, 1 a semantic violation and 2 an input, usage or I/O error. For multiple records the highest status wins. Diagnostic indices are zero-based along the flattened vector.
+
+[The default suite](scripts/check.sh) builds every module, inspects theorem dependencies, runs `leanchecker`, replays a concrete proof and verifies that tampering breaks it. Its [independent Python oracle](tests/check.py) enumerates all 511 ordered positive-length partitions of one to nine tokens, changes each of the 11 fields in turn and checks 5,621 rejections. It also exercises malformed input, shape and integer boundaries. Once the Lean toolchain is installed, the default suite runs offline.
+
+### Optional CPU reproduction
+
+The following setup was tested on Linux with Python 3.13. The capture requires no pretrained model, GPU or dataset.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --only-binary=:all: --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+.venv/bin/python -m pip install --only-binary=:all: 'transformers==4.57.3'
+PYTHON=.venv/bin/python ./scripts/check.sh --framework
+```
+
+[The capture script](scripts/capture.py) runs the pinned [collator implementation](https://github.com/huggingface/transformers/blob/v4.57.3/src/transformers/data/data_collator.py#L1878-L1962). It builds a same-owner triangular mask, probes [PyTorch CPU SDPA](https://docs.pytorch.org/docs/2.8/generated/torch.nn.functional.scaled_dot_product_attention.html) with zero scores and identity values, and checks every recovered attention interval. It observes the tensor passed from [`ForCausalLMLoss`](https://github.com/huggingface/transformers/blob/v4.57.3/src/transformers/loss/loss_utils.py#L42-L64) into [cross entropy](https://docs.pytorch.org/docs/2.8/generated/torch.nn.functional.cross_entropy.html).
+
+The optional suite compares the capture byte for byte, checks another 127 ordered partitions through seven tokens, and compares packed and per-row outputs and gradients within explicit tolerances. For all-ignored targets it checks the observed NaN mean and skips the loss gradient comparison. The CPU probe is deliberately small, up to 128 tokens with IDs from 0 to 4095.

@@ -1,0 +1,13 @@
+name = "lean-packing"
+version = "0.1.0"
+defaultTargets = ["Packing", "packing"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Packing"
+
+[[lean_exe]]
+name = "packing"
+root = "Main"
