@@ -41,13 +41,17 @@ if [[ ${1:-} == --framework || ${1:-} == --sft ]]; then
 fi
 
 lake env lean -DwarningAsError=true tests/WindowAudit.lean
-lake env leanchecker Packing.Accumulation Window
+lake env leanchecker Packing.Accumulation Packing.Measured Window
 "$python" tests/window.py
+"$python" tests/measured.py
 if [[ ${1:-} == --framework || ${1:-} == --sft ]]; then
     mkdir "$tmp/ddp"
     "$python" scripts/capture_ddp.py --out "$tmp/ddp"
     for name in ddp empty tail local-mean; do
         cmp "$tmp/ddp/$name.json" "examples/$name.json"
+    done
+    for name in ddp empty tail local-mean bad-backward; do
+        cmp "$tmp/ddp/measured/$name.json" "examples/measured/$name.json"
     done
 fi
 

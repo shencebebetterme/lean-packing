@@ -4,5 +4,6 @@ import Packing.Loss
 import Packing.Check
 import Packing.Equivalence
 import Packing.Accumulation
+import Packing.Measured
 import Packing.Wire
 import Packing.SFT

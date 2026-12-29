@@ -44,7 +44,34 @@ The command reads one JSON file. Status 0 means accepted, 1 indicates a semantic
 
 [`normalized`](Packing/Accumulation.lean) proves equality with the mean over all active tokens for **any** rational-valued contribution per step, rank, logit and target. Instantiate it with a loss or each gradient coordinate. Both objectives return `none` on an empty window. The emitted certificate checks the supplied values by kernel reduction. The proof assumes identical per-token contributions, fixed parameters during accumulation, linear gradients and ordinary DDP averaging. Source data, window boundaries, capture fidelity, JSON parsing and framework execution are trusted. This model excludes floating-point error, autograd correctness, attention isolation, custom reduction hooks, clipping and optimizer updates. Use the joined SFT mode above to check the source tokens, mask intersection and attention as well.
 
-Using the Python environment below, `PYTHON=.venv/bin/python ./scripts/check.sh --framework` also runs the [PyTorch Gloo capture](scripts/capture_ddp.py) and compares all four files byte for byte. It runs a float64 embedding model with summed cross entropy and DDP `no_sync`, comparing loss and all gradient entries against an independent single-process mean (absolute and relative tolerance 1e−12). The [incorrect scaling run](examples/local-mean.json) must differ in loss and maximum absolute gradient error by more than 1e−3.
+### Check the observed losses and gradients
+
+The [backward-hook failure](examples/measured/bad-backward.json) has exactly the same window metadata as the [good run](examples/measured/ddp.json). Both report a forward loss of **4 bits**. A PyTorch hook halves the gradients, giving a maximum absolute error of **0.09921875**. The first discrepancy is microbatch 0, coordinate 17. The observed value is 0.025 and the model gives 0.05. Use measured mode for numeric evidence. The plain window command checks the schedule, masks and scaling metadata only.
+
+```sh
+lake build
+.lake/build/bin/window --measured examples/measured/ddp.json
+.lake/build/bin/window --emit-lean --measured examples/measured/ddp.json > /tmp/Measured.lean
+python3 scripts/verify_window.py --measured --certificate /tmp/Measured.lean examples/measured/ddp.json
+# Expected exit 1 for a gradient-only fault
+.lake/build/bin/window --measured examples/measured/bad-backward.json
+```
+
+[The verifier](scripts/verify_window.py) also accepts a plain window or `--sft BATCH.json WINDOW.json`. It snapshots the input files, regenerates proof source from the local build and runs Lean on that fresh source. With `--certificate FILE` it first compares the supplied bytes with the regenerated file. Even adding a newline to either JSON input invalidates the old certificate, with exit 1 and `certificate_mismatch`. The input bytes appear as hex comments and the typed data appear in the theorem. Only the trusted emitter's output goes to Lean. The pairing check is external to the kernel. It binds the capture as supplied and does not authenticate its origin.
+
+A measured record has two required objects, `window` as above and `probe` containing the following observations.
+
+| Field | CPU capture |
+| --- | --- |
+| `weight_bits` | 64 row-major exponents of the 8×8 float64 embedding with logits −exponent × ln(2). Each row cyclically shifts probabilities [64,32,16,8,4,2,1,1]/128 by the input ID. IDs are 0–7. |
+| `locals` | One object per microbatch in schedule order. `input_ids` and unshifted `labels` come from the packed tensors. `values` contains scaled local loss and the 64 local parameter gradients recorded by a hook before accumulation. `after_backward` contains the 64 accumulated gradients, synchronized on the last step. |
+| `single`, `ranks` | Independent single-process vector and one `{rank, values}` per Gloo rank in rank order. Values are global mean loss followed by all synchronized gradients. All result vectors, including the local hooks, are empty on a skipped window. |
+
+Coordinate 0 is cross-entropy converted to bits. Coordinates 1–64 are gradients of the original natural-log loss in row-major order. All outputs use nearest integers in units of 10⁻¹². The checker uses exact integer cross-products, so the selected local and global means must be representable on that grid. A nonrepresentable third fails. [`measured_mean`](Packing/Measured.lean) derives the result for every measured coordinate from the local score calculations and recorded reductions. [`source_mean`](Packing/Measured.lean) recovers the same mean by looking only at adjacent tokens within each original sample. It neither consumes the shifted labels nor reconstructs rank indices in that reference calculation.
+
+The model takes dyadic probabilities, negative log-base-2 loss and the softmax-minus-one-hot derivative as its scoring rules. Floating-point evaluation, rounding to the grid, hook provenance and the framework implementation remain trusted. A matching record only certifies the recorded grid values for this model. It gives no numerical guarantee for arbitrary Llama weights or kernels.
+
+Using the Python environment below, `PYTHON=.venv/bin/python ./scripts/check.sh --framework` runs the [two-rank Gloo capture](scripts/capture_ddp.py) and compares four metadata and five measured records byte for byte. The capture also compares unrounded float64 mean loss and every gradient with an independent per-pair evaluation (absolute and relative tolerance 1e−12). The [microbatch-mean control](examples/measured/local-mean.json) must change loss and maximum gradient error by more than 1e−3. The [offline regressions](tests/measured.py) independently reconstruct the source-pair scores and change each coordinate, including the case where every rank and the reference agree on a wrong result.
 
 ## Try a fully supervised capture
 

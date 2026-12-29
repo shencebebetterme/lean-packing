@@ -44,7 +44,34 @@ lake exe window examples/local-mean.json
 
 [`normalized` 定理](Packing/Accumulation.lean)允许为每个步、rank、logit 和目标指定任意有理数贡献，证明分布式结果等于所有有效 token 的均值。贡献可取损失或任意梯度坐标，空窗口两边均返回 `none`。生成的证书由 Lean 内核计算核验输入值。证明假设逐 token 贡献相同、累积期间参数固定、梯度线性相加且 DDP 标准求平均。信任源数据、窗口边界、采集过程、JSON 解析和框架执行。此模型不覆盖浮点误差、自动微分正确性、注意力隔离、自定义规约、裁剪或优化器更新。使用上面的 SFT 联合模式还可核对源 token、掩码交集和注意力。
 
-使用下文的 Python 环境执行 `PYTHON=.venv/bin/python ./scripts/check.sh --framework`，会运行 [PyTorch Gloo 采集](scripts/capture_ddp.py)并逐字节比对四条记录。脚本使用 float64 嵌入模型、求和交叉熵和 DDP `no_sync`，对照独立单机均值的损失和全部梯度元素，绝对和相对容差均为 1e−12。[错误缩放实验](examples/local-mean.json)要求损失绝对误差与最大梯度绝对误差都大于 1e−3。
+### 核对实测损失和梯度
+
+[反向钩子故障记录](examples/measured/bad-backward.json)和[正确记录](examples/measured/ddp.json)的窗口元数据完全相同，前向损失均为 **4 比特**。PyTorch 钩子将梯度减半，最大绝对误差为 **0.09921875**。首个差异出现在微批次 0 的坐标 17，实测为 0.025，模型计算得 0.05。普通窗口命令只核对调度、掩码及缩放元数据，核对数值时使用实测模式。
+
+```sh
+lake build
+.lake/build/bin/window --measured examples/measured/ddp.json
+.lake/build/bin/window --emit-lean --measured examples/measured/ddp.json > /tmp/Measured.lean
+python3 scripts/verify_window.py --measured --certificate /tmp/Measured.lean examples/measured/ddp.json
+# 只有梯度错误，预期退出码 1
+.lake/build/bin/window --measured examples/measured/bad-backward.json
+```
+
+[验证脚本](scripts/verify_window.py)也支持普通窗口或 `--sft BATCH.json WINDOW.json`。脚本给输入文件做快照，用本地构建重新生成证明，再让 Lean 复验新生成的文件。指定 `--certificate FILE` 时，先逐字节比较外部证书和新生成的文件。即使只给任一 JSON 加一个换行，原证书也会以退出码 1 和 `certificate_mismatch` 被拒绝。证明文件用十六进制注释保存原始字节，在定理中保存类型化数据。脚本只让 Lean 运行本地可信生成器的输出。配对检查在内核外完成，绑定所给记录，不鉴定采集来源。
+
+实测记录必须有两个对象，`window` 格式同上，`probe` 有以下观测字段。
+
+| 字段 | CPU 采集内容 |
+| --- | --- |
+| `weight_bits` | 8×8 的 float64 嵌入表按行排列的 64 个指数，logit 等于负指数乘 ln(2)。每行概率为 [64,32,16,8,4,2,1,1]/128，按输入 ID 循环左移。ID 范围为 0–7。 |
+| `locals` | 按调度顺序每个微批次一项。`input_ids` 和未移位的 `labels` 来自打包张量。`values` 包含缩放后的局部损失和钩子在累积前观测的 64 个参数梯度。`after_backward` 保存反向传播后的 64 个累积梯度，最后一步已同步。 |
+| `single`、`ranks` | 独立单机向量和每个 Gloo rank 按序记录的 `{rank, values}`。向量依次为全局平均损失及全部同步梯度。跳过整窗时，包括局部钩子值在内的所有结果向量均为空。 |
+
+坐标 0 是换算成比特的交叉熵，坐标 1–64 是原自然对数损失的梯度，按行排列。所有输出均按 10⁻¹² 为单位取最近整数。检查器对精确整数交叉相乘，因此局部及全局均值必须能用这个精度精确表示。例如无法精确表示的三分之一会被拒绝。[`measured_mean`](Packing/Measured.lean) 从局部评分计算与观测的规约推出每个实测坐标的结果。[`source_mean`](Packing/Measured.lean) 进一步证明直接查看每条原始样本内的相邻 token 对可得相同均值，参考计算无需移位标签或 rank 编号。
+
+模型采用分母为 2 的幂的概率、以 2 为底的负对数损失和 softmax 减去独热向量的梯度公式。浮点计算、定点转换、钩子来源和框架实现仍属信任边界。证书只验证该模型下记录的定点数值，不保证任意 Llama 权重或内核的数值结果。
+
+使用下文的 Python 环境执行 `PYTHON=.venv/bin/python ./scripts/check.sh --framework`，会运行[双进程 Gloo 采集](scripts/capture_ddp.py)，逐字节比对 4 条元数据和 5 条实测记录。采集时也将未转为定点数的 float64 平均损失和每个梯度与独立的逐对参考计算比较，绝对和相对容差均为 1e−12。[微批次均值反例](examples/measured/local-mean.json)要求损失绝对误差和最大梯度绝对误差均大于 1e−3。[离线回归](tests/measured.py)独立重建相邻 token 对的评分并修改每个坐标，也覆盖所有 rank 与参考值同时出错、彼此仍然相等的情况。
 
 ## 查看完整监督的实采记录
 

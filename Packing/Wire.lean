@@ -12,7 +12,7 @@ def recordLimit := 16 * 1024 * 1024
 names. Counting colons is exact after structural validation, since there
 are no string values and none of the allowed names contains a colon.
 It lets us reject duplicate keys even though Json.parse keeps the last. -/
-def preflight (raw : String) : Except String Nat := do
+def preflight (raw : String) (maxDepth : Nat := 4) : Except String Nat := do
   if raw.utf8ByteSize > recordLimit then throw "record exceeds 16 MiB"
   let mut fields := 0
   let mut digits := 0
@@ -21,7 +21,7 @@ def preflight (raw : String) : Except String Nat := do
     if c == ':' then fields := fields + 1
     if c == '[' || c == '{' then depth := depth + 1
     if c == ']' || c == '}' then depth := depth - 1
-    if depth > 4 then throw "record nested too deeply"
+    if depth > maxDepth then throw "record nested too deeply"
     if c == '.' || (digits > 0 && (c == 'e' || c == 'E')) then
       throw "use plain integer literals"
     digits := if c.isDigit then digits + 1 else 0
