@@ -1,12 +1,34 @@
 # Lean Sequence Packing
 
-[中文](README.zh-CN.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory)
+Check packed training and batched decoding against independent runs of the same sequences.
+
+[中文](README.zh-CN.md) · [Cached decoding](#cached-decoding-across-a-changing-batch) · [Training batches](#read-the-proof) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory)
+
+> **Two requests swapped rows. The last layer missed the swap, changing 40 of 80 logits while all ten greedy choices stayed the same.**
+
+When changing a dynamic batch scheduler, check that keys and values follow each request through every layer. These CPU Llama captures let you compare a [correct swap](examples/kv/swap.json) with an [injected fault](examples/kv/stale.json) and locate the first visible key that came from the wrong row.
+
+Run offline from the repository root with the [pinned Lean toolchain](lean-toolchain) and Python 3.10+. Only the Python standard library is needed.
+
+```sh
+lake build Packing.KV
+python3 -S scripts/kv.py examples/kv/swap.json
+
+# Counterexample, expected exit 1
+python3 -S scripts/kv.py examples/kv/stale.json
+```
+
+The [checker](scripts/kv.py) accepts the correct swap (exit 0). The fault produces `cache_history` (exit 1), with 40 `logit_changes` and zero `greedy_changes`.
+
+In frame 1, row 0 now belongs to request 1. At layer 1, slot 1, the first key channel reads −288 instead of −863 in units of 10⁻⁴. Check that every layer applies `index_select` with `[1, 0]` to both K and V during the swap.
+
+[Lean](Packing/KV.lean) checks the recorded reads, cache and scores on this grid, assuming faithful capture and reliable per-request references. Exit 2 signals an input, certificate or tool error.
+
+## Read the proof
 
 Check packed causal language-model batches against separate training samples. Lean 4 verifies attention boundaries, prediction targets and supervision masks. The DDP checks trace loss and gradient normalization back to valid tokens across accumulation windows.
 
-[Replay a proof](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-seq-packing) · [Cached decoding](#cached-decoding-across-a-changing-batch)
-
-## Read the proof
+[Replay a proof](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-seq-packing)
 
 [`packing_equivalence`](Packing/Equivalence.lean) compares two complete, ordered lists of events. An event consists of the local position, visible tokens in key order and the target or ignore value. This includes all ignored events.
 
@@ -183,7 +205,7 @@ The optional suite compares the capture byte for byte, checks another 127 ordere
 
 ## Cached decoding across a changing batch
 
-A two-layer CPU Llama accepted two prompts of different lengths. During the next call the requests swapped rows and appended two tokens each. The final call kept only the longer request. In the [faulty run](examples/kv/stale.json) the caller skipped the last layer during the swap. **40 of 80 logits changed, yet all ten greedy choices stayed the same.** At request 1, logical position 2, the oldest key's first channel in layer 1 reads −288 where the independent run gives −863, in units of 10⁻⁴.
+A two-layer CPU Llama prefills two prompts of different lengths. The requests swap rows and append two tokens each. Only the longer request remains for the final call. At logical position 2, the shorter request reads its oldest key from physical slot 1 because slot 0 is left padding.
 
 | CPU observation | Result on the recorded grid |
 | --- | --- |

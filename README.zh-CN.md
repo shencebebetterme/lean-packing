@@ -1,12 +1,34 @@
 # Lean Sequence Packing · 训练序列打包
 
-[English](README.md) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory/blob/main/README.zh-CN.md)
+用逐条执行的结果核对打包训练和批量解码，检查每个词元能看到哪些上下文。
+
+[English](README.md) · [KV 缓存解码](#动态批次中的-kv-缓存解码) · [训练打包](#从主定理开始读) · [LeanFactory](https://github.com/shencebebetterme/LeanFactory/blob/main/README.zh-CN.md)
+
+> **两个请求换行时，最后一层的 KV 缓存漏换了。80 个 logit 有 40 个改变，10 次贪心选择却完全相同。**
+
+修改动态批次调度器时，可以用这组 CPU Llama 记录检查每一层的键和值是否跟着请求移动。对照[正确交换](examples/kv/swap.json)和[故意漏换一层](examples/kv/stale.json)的记录，能定位到可见范围内第一个来自错误行的键。
+
+安装仓库[指定的 Lean 工具链](lean-toolchain)和 Python 3.10+ 后，在仓库根目录离线运行，无需安装 PyTorch。
+
+```sh
+lake build Packing.KV
+python3 -S scripts/kv.py examples/kv/swap.json
+
+# 反例，预期退出码 1
+python3 -S scripts/kv.py examples/kv/stale.json
+```
+
+[检查器](scripts/kv.py)对正确交换返回 0。漏换时返回 1，报告 `cache_history`，其中 `logit_changes` 为 40，`greedy_changes` 为 0。
+
+第 1 帧第 0 行现在属于请求 1，但第 1 层槽位 1 的键首通道读到 −288，预期为 −863，单位为 10⁻⁴。检查这次交换时两层的 K 和 V 是否都执行了 `index_select`，下标应为 `[1, 0]`。
+
+[Lean 内核](Packing/KV.lean)复验记录中的读址和网格上的缓存值与得分，假设采集与逐请求参考执行可靠。退出码 2 表示输入、证书或工具错误。
+
+## 从主定理开始读
 
 检查因果语言模型的打包批次与逐样本训练是否一致。Lean 4 核对注意力边界、预测目标和监督掩码，并根据累积窗口内的有效词元复查 DDP 损失和梯度归一化。
 
-[复验命令与证明](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-seq-packing) · [KV 缓存解码](#动态批次中的-kv-缓存解码)
-
-## 从主定理开始读
+[复验命令与证明](https://github.com/shencebebetterme/LeanFactory/blob/main/PROJECTS.md#lean-seq-packing)
 
 [`packing_equivalence`](Packing/Equivalence.lean) 比较两个完整、有序的事件列表。每个事件包含样本内位置、按键顺序排列的可见 token、目标或忽略值。两侧都保留被忽略的事件。
 
@@ -183,7 +205,7 @@ PYTHON=.venv/bin/python ./scripts/check.sh --framework
 
 ## 动态批次中的 KV 缓存解码
 
-两层 CPU Llama 先对两条不同长度的提示词做预填充。下一次调用交换两行，每条请求追加两个 token。最后一次调用仅保留较长的请求。[故障记录](examples/kv/stale.json)中，调用方交换行时遗漏了最后一层。**80 个 logit 有 40 个改变，10 次贪心选择却完全相同。** 请求 1 的逻辑位置 2 读取第 1 层最早的键时，首个通道是 −288，独立执行给出 −863，单位为 10⁻⁴。
+两层 CPU Llama 先对两条不同长度的提示词做预填充，再交换两行，每条请求追加两个 token。最后一次调用仅保留较长的请求。短请求在逻辑位置 2 读取第一个键时，左侧有一个填充槽，所以最早的键在物理槽位 1。
 
 | CPU 实测记录 | 整数网格上的结果 |
 | --- | --- |
